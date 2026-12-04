@@ -49,6 +49,13 @@ reference:
     - starts_with("nacc_na")
     - starts_with("parse_codes")
 
+  - title: Harmonization
+    desc: >
+         Put a measure from several batches (e.g. PET tracers) on a common scale.
+    contents:
+    - equipercentile_link
+    - harmonize_tau
+
 navbar:
   structure:
     left:  [intro, reference, articles, news]

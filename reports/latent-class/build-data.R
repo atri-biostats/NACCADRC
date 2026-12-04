@@ -12,7 +12,8 @@
 #     protocol MRI (HIPPOVOL), with implausible volumes set to NA, and ICV from
 #     ESTIMATEDTOTALINTRACRANIALVOL / 1000 or NACCICV (cm3);
 #   - amyloid PET centiloids (latest processing per scan);
-#   - tau PET meta-temporal SUVR harmonized across tracers by ComBat;
+#   - tau PET meta-temporal SUVR on the flortaucipir scale (taupetnpdka
+#     METATEMPORALSUVR_FTP; case-mix-weighted equipercentile linking);
 #   - PHC harmonized cognition dated by UDS visit;
 #   - BIRTHDATE from the package (BIRTHYR, BIRTHMO, day 15).
 # Requires the installed NACCADRC package (release 75 or later).
@@ -100,8 +101,8 @@ outcomes <- bind_rows(
   dd %>% filter(!is.na(CENTILOIDS)) %>%
     transmute(NACCID, DATE, Y = CENTILOIDS,
       outcome = 2, Outcome = 'Amyloid PET (CL)'),
-  dd %>% filter(!is.na(Tau_PET_ComBat)) %>%
-    transmute(NACCID, DATE, Y = Tau_PET_ComBat,
+  dd %>% filter(!is.na(Tau_PET_FTP)) %>%
+    transmute(NACCID, DATE, Y = Tau_PET_FTP,
       outcome = 3, Outcome = 'Tau PET (SUVR)'),
   dd %>% filter(!is.na(PHC_MEM)) %>%
     transmute(NACCID, DATE, Y = -PHC_MEM, outcome = 4, Outcome = 'Memory'),

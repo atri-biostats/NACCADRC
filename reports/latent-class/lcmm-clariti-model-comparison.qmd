@@ -171,7 +171,7 @@ package's shared data preparation (`vignettes/_basic-summaries-data.qmd`):
   women with spuriously smaller adjusted volumes.
 - **Amyloid PET:** centiloids, latest processing per scan, SCAN, CLARiTI, and
   legacy mixed protocol.
-- **Tau PET:** meta-temporal SUVR harmonized across tracers by ComBat.
+- **Tau PET:** meta-temporal SUVR on the flortaucipir scale (case-mix-weighted equipercentile linking of MK6240; `?NACCADRC::harmonize_tau`).
 - **Cognition:** PHC harmonized memory, executive function, and language
   composites dated by UDS visit, sign flipped so higher values are worse.
 - **Covariates:** sex, education, APOE genotype, and first UDS diagnosis;

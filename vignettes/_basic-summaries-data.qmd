@@ -92,6 +92,7 @@ dd_atn <- clariti_edc %>%
       arrange(NACCID, SCANDATE, desc(PROCESSDATE)) %>%
       distinct(NACCID, SCANDATE, .keep_all = TRUE) %>%
       select(NACCID, DATE = SCANDATE, Tau_PET = METATEMPORALSUVR,
+        Tau_PET_FTP = METATEMPORALSUVR_FTP,  # flortaucipir scale, see ?harmonize_tau
         Tau_TRACER = TRACER, Tau_PROJECT = PROJECT) %>%
       distinct(NACCID, DATE, .keep_all = TRUE),
     by = c('NACCID', 'DATE')) %>%
@@ -134,7 +135,8 @@ dd <- dd_atn %>%
   arrange(NACCID, DATE) %>%
   group_by(NACCID) %>%                   # Carry Dx information forward/back
   tidyr::fill(all_of(c("NACCUDSD", "NACCETPR", "NACCLBDS")), .direction = "downup") %>%
-  mutate(ICV = mean(ICV, na.rm = TRUE)) %>% # Average ICV over visits
+  mutate(ICV_SCAN = ICV,                 # each scan's own ICV
+    ICV = mean(ICV, na.rm = TRUE)) %>%   # Average ICV over visits
   ungroup() %>%
   mutate(
     Age = as.numeric(DATE - BIRTHDATE)/365.25,
@@ -142,6 +144,51 @@ dd <- dd_atn %>%
     NACCUDSD = recode_udsd(NACCUDSD))
 
 stopifnot(with(dd, !any(duplicated(paste(NACCID, DATE)))))
+
+## ICV-adjusted hippocampal volume ----
+# Hippocampal volume scales with head size (women's are about 0.5 cm3 smaller
+# on average, almost all from smaller ICV), and the legacy mixed protocol
+# (DeCarli lab HIPPOVOL, NACCICV) and SCAN/CLARiTI (FreeSurfer HIPPOCAMPUS,
+# eTIV) pipelines differ. HIPPOCAMPUS_ICV removes both: the volume a
+# participant would have at the median ICV, on the SCAN/CLARiTI scale. The
+# adjustment is estimated separately for each MRI source in cognitively
+# normal participants (UDS diagnosis at the scan; first scan per participant
+# and source):
+#   HIPPOCAMPUS ~ ICV + age,
+# and each scan's volume is shifted by the difference between its source's
+# expectation at its own ICV and the SCAN/CLARiTI expectation at the median
+# ICV, both at age 70, so age-related loss is kept. A slope pooled over all
+# scans and diagnoses under-corrects for ICV (the legacy slope is steeper)
+# and leaves women with spuriously smaller adjusted volumes.
+hipp_icv_ref <- dd %>%
+  filter(!is.na(HIPPOCAMPUS), !is.na(ICV_SCAN), !is.na(Age),
+    NACCUDSD == "Normal cognition") %>%
+  mutate(MRI_SOURCE = if_else(MRI_PROJECT == "SCAN MP", "legacy", "SCAN")) %>%
+  arrange(NACCID, MRI_SOURCE, DATE) %>%
+  distinct(NACCID, MRI_SOURCE, .keep_all = TRUE)
+hipp_icv_fits <- split(hipp_icv_ref, hipp_icv_ref$MRI_SOURCE) %>%
+  lapply(function(d) lm(HIPPOCAMPUS ~ ICV_SCAN + Age, data = d))
+hipp_icv_median <- median(hipp_icv_ref$ICV_SCAN)
+hipp_icv_target <- unname(predict(hipp_icv_fits[["SCAN"]],
+  newdata = tibble(ICV_SCAN = hipp_icv_median, Age = 70)))
+# About a fifth of legacy scans have HIPPOVOL but no NACCICV; those use the
+# participant's mean ICV from their other scans from the same source (ICV is
+# stable within a person; sources are not mixed).
+dd <- dd %>%
+  mutate(MRI_SOURCE = case_when(
+    is.na(HIPPOCAMPUS) ~ NA_character_,
+    MRI_PROJECT == "SCAN MP" ~ "legacy",
+    TRUE ~ "SCAN")) %>%
+  group_by(NACCID, MRI_SOURCE) %>%
+  mutate(ICV_ADJ = coalesce(ICV_SCAN,
+    if (all(is.na(ICV_SCAN))) NA_real_ else mean(ICV_SCAN, na.rm = TRUE))) %>%
+  ungroup()
+dd$HIPPOCAMPUS_ICV <- NA_real_
+for (src in names(hipp_icv_fits)) {
+  i <- which(dd$MRI_SOURCE == src & !is.na(dd$ICV_ADJ))
+  dd$HIPPOCAMPUS_ICV[i] <- dd$HIPPOCAMPUS[i] - predict(hipp_icv_fits[[src]],
+    newdata = tibble(ICV_SCAN = dd$ICV_ADJ[i], Age = 70)) + hipp_icv_target
+}
 
 CLARiTI_id <- dd %>%
   filter(grepl("CLARITI", MRI_PROJECT) | grepl("CLARITI", Tau_PROJECT) |
@@ -163,19 +210,6 @@ Mixed_id <- dd %>%
 scan_mri_id <- dd %>%
   filter(!is.na(HIPPOCAMPUS), MRI_PROJECT != 'SCAN MP') %>%
   pull(NACCID) %>% unique()
-
-# harmonize tau PET data ----
-tmp <- dd %>% filter(!is.na(Tau_PET) & !is.na(Age)) %>%
-  mutate(across(where(is.factor), fct_drop))
-set.seed(42)
-tmp$Tau_PET_ComBat <- sva::ComBat(
-  dat=rbind(tmp$Tau_PET, jitter(tmp$Tau_PET)), # ComBat needs two rows
-  batch=tmp$Tau_TRACER,
-  mod=model.matrix(~Age + SEX, tmp), par.prior=TRUE, prior.plots=FALSE)[1,]
-
-dd <- dd %>%
-  left_join(tmp %>% select(NACCID, DATE, Tau_PET_ComBat),
-    by = c('NACCID', 'DATE'))
 
 ## CLARiTI visit and the UDS visit closest to it ----
 # CLARiTI visit: first consent date (CNSTDT1), or screening date (SCREENDT)
@@ -247,8 +281,10 @@ dd_cross <- dd %>%
     AMYLOID_STATUS = structure(AMYLOID_STATUS, label = 'Amyloid status'),
     CENTILOIDS = structure(CENTILOIDS, label = 'Amyloid (CL)'),
     HIPPOCAMPUS = structure(HIPPOCAMPUS, label = 'Hippocampal volume (cm3)'),
+    HIPPOCAMPUS_ICV = structure(HIPPOCAMPUS_ICV,
+      label = 'Hippocampal volume, ICV-adjusted (cm3)'),
     Tau_PET = structure(Tau_PET, label = 'Tau PET, raw (SUVR)'),
-    Tau_PET_ComBat = structure(Tau_PET_ComBat, label = 'Tau PET, ComBat-harmonized (SUVR)'),
+    Tau_PET_FTP = structure(Tau_PET_FTP, label = 'Tau PET, flortaucipir scale (SUVR)'),
     WMH = structure(WMH, label = 'WMH volume (cm3)'),
     Tau_TRACER = structure(Tau_TRACER, label = 'Tau PET tracer'),
     NACCETPR = structure(NACCETPR, label = 'Primary etiologic diagnosis'),
@@ -294,7 +330,7 @@ clariti_n$uds_pending_imaging <- clariti_n$uds - clariti_n$imaging_uds
 #| code-fold: true
 
 ## A/T/V status from quantitative cut-offs ----
-# A+: amyloid PET >= 25 CL. T+: ComBat-harmonized meta-temporal tau PET
+# A+: amyloid PET >= 25 CL. T+: meta-temporal tau PET on the flortaucipir scale
 # SUVR >= 1.40. V+: WMH volume in the top quartile (>= 75th percentile) of
 # participants with SCAN/CLARiTI MRI, one scan per participant. No consensus
 # WMH cut-off exists; Gaussian mixtures on log WMH found no separate high-WMH
@@ -314,7 +350,7 @@ dd_cross <- dd_cross %>%
   mutate(
     A_status = pos_neg(CENTILOIDS, atv_cutoffs[["amyloid_CL"]], "A") %>%
       structure(label = 'Amyloid PET (>= 25 CL)'),
-    T_status = pos_neg(Tau_PET_ComBat, atv_cutoffs[["tau_SUVR"]], "T") %>%
+    T_status = pos_neg(Tau_PET_FTP, atv_cutoffs[["tau_SUVR"]], "T") %>%
       structure(label = 'Tau PET (>= 1.40 SUVR)'),
     V_status = pos_neg(WMH, atv_cutoffs[["wmh_cc"]], "V") %>%
       structure(label = sprintf('WMH (>= %.1f cm3, top quartile)',
@@ -409,12 +445,15 @@ clariti_completers <- function(dd_cross) {
 
 # Panels: amyloid, tau, hippocampus, and WMH (log10 cm3). Dashed lines mark
 # the A/T/V cut-offs. Panel labels put units on their own line; n per
-# diagnosis is part of each panel's x-axis labels.
-plot_clariti_imaging <- function(dd_cross, complete_only = FALSE) {
+# diagnosis is part of each panel's x-axis labels. hipp_var: raw
+# (HIPPOCAMPUS) or ICV-adjusted (HIPPOCAMPUS_ICV) hippocampal volume.
+plot_clariti_imaging <- function(dd_cross, complete_only = FALSE,
+  hipp_var = "HIPPOCAMPUS") {
   measures <- c(
     amyloid = "Amyloid PET\n(CL)",
     tau     = "Tau PET MTL\n(SUVR)",
-    hipp    = "Hippocampal volume\n(cm3)",
+    hipp    = if (hipp_var == "HIPPOCAMPUS_ICV")
+      "Hippocampal volume,\nICV-adjusted (cm3)" else "Hippocampal volume\n(cm3)",
     wmh     = "WMH volume\n(log10 cm3)")
   if (complete_only) dd_cross <- clariti_completers(dd_cross)
   pd <- dd_cross %>%
@@ -428,7 +467,7 @@ plot_clariti_imaging <- function(dd_cross, complete_only = FALSE) {
         TRUE ~ "CI-nonAD") %>% factor(c("NC", "CI-AD", "CI-nonAD"))) %>%
     filter(!is.na(Diagnosis)) %>%
     transmute(NACCID, Diagnosis,
-      amyloid = CENTILOIDS, tau = Tau_PET_ComBat, hipp = HIPPOCAMPUS,
+      amyloid = CENTILOIDS, tau = Tau_PET_FTP, hipp = .data[[hipp_var]],
       wmh = log10(WMH)) %>%
     pivot_longer(names(measures), names_to = 'key', values_to = 'Value') %>%
     filter(is.finite(Value)) %>%
@@ -634,10 +673,10 @@ plot_spaghetti_clariti <- function(dd, value, project, ylab, alpha = 1,
 plot_loess <- function(dd) {
   pd1 <- dd %>%
     select(NACCID, Age, Etiology, NACCUDSD, NACCETPR,
-      CENTILOIDS, HIPPOCAMPUS, Tau_PET_ComBat) %>%
+      CENTILOIDS, HIPPOCAMPUS, Tau_PET_FTP) %>%
     rename(
       `Amyloid PET (CL)` = CENTILOIDS, `Hipp. volume` = HIPPOCAMPUS,
-      `Tau PET (MTL SUVR)` = Tau_PET_ComBat) %>%
+      `Tau PET (MTL SUVR)` = Tau_PET_FTP) %>%
     add_initial_dx() %>%
     pivot_longer(`Amyloid PET (CL)`:`Tau PET (MTL SUVR)`) %>%
     filter(!is.na(value), !is.na(NACCUDSD)) %>%
@@ -647,13 +686,13 @@ plot_loess <- function(dd) {
 
   pd2_0 <- dd %>%
     select(NACCID, Age, Memory = PHC_MEM, Etiology, NACCUDSD, NACCETPR,
-      CENTILOIDS, HIPPOCAMPUS, Tau_PET_ComBat) %>%
+      CENTILOIDS, HIPPOCAMPUS, Tau_PET_FTP) %>%
     add_initial_dx() %>%
     mutate(
       Dx0 = `Initial Dx`,
       Memory_int = zoo::na.approx(Memory, na.rm = FALSE)) %>%
     select(NACCID, Age, `Initial Dx`, Dx0, Memory, Memory_int, Etiology,
-      NACCUDSD, NACCETPR, CENTILOIDS, HIPPOCAMPUS, Tau_PET_ComBat) %>%
+      NACCUDSD, NACCETPR, CENTILOIDS, HIPPOCAMPUS, Tau_PET_FTP) %>%
     filter(!is.na(Age), !is.na(Dx0)) %>%
     ungroup()
 
@@ -677,7 +716,7 @@ plot_loess <- function(dd) {
         !is.na(Memory_lme) ~ Memory_lme)) %>%
     rename(
       `Amyloid PET (CL)` = CENTILOIDS, `Hipp. volume` = HIPPOCAMPUS,
-      `Tau PET (MTL SUVR)` = Tau_PET_ComBat) %>%
+      `Tau PET (MTL SUVR)` = Tau_PET_FTP) %>%
     pivot_longer(`Amyloid PET (CL)`:`Tau PET (MTL SUVR)`) %>%
     filter(!is.na(value), !is.na(Memory_i), !is.na(NACCUDSD)) %>%
     mutate(name = factor(name, levels = c(

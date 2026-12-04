@@ -15158,7 +15158,7 @@ NULL
 
 #' taupetnpdka
 #' @description NACCADRC SCAN/CLARiTI, SCAN Imaging PET dataset. SCAN Tau PET data processed through SCAN PET Core (Contains SCAN-compliant data on ADRC participants funded through any mechanism, including P30 funds, CLARiTI funded, or other sources), Legacy (Mixed Protocol) PET data processed by the Stanford University lab (Director: Dr. Beth Mormino) spanning multiple PET sequences (Contains legacy/mixed protocol data). The data is sourced from the file(s) investigator_scan_clariti_taupetnpdka_nacc75.csv, investigator_scan_mp_taupetnpdka_nacc74.csv. 
-#' @format A data frame with 3876 rows and 185 variables:
+#' @format A data frame with 3876 rows and 186 variables:
 #' \describe{
 #'   \item{PROJECT}{}
 #'   \item{NACCADC}{ADC at which subject was seen (100-9999)}
@@ -15171,6 +15171,7 @@ NULL
 #'   \item{ACQUISITIONTIME}{}
 #'   \item{QCSTATUS}{}
 #'   \item{METATEMPORALSUVR}{}
+#'   \item{METATEMPORALSUVR_FTP}{Meta temporal SUVR on the flortaucipir scale (case-mix-weighted equipercentile linking; see ?harmonize_tau)}
 #'   \item{CTXENTORHINALSUVR}{}
 #'   \item{INFERIORCEREBELLUMSUVR}{}
 #'   \item{ERODEDSUBCORTICALWMSUVR}{}

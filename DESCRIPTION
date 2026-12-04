@@ -16,6 +16,7 @@ Collate:
     'data.R'
     'other-data.R'
     'nacc-codes.R'
+    'harmonize.R'
     'NACCADRC-package.R'
 Suggests: 
     quarto,
@@ -26,7 +27,6 @@ Suggests:
     ggsci,
     tidyr,
     dplyr,
-    sva,
     reactable,
     ggbeeswarm,
     zoo,
@@ -40,5 +40,6 @@ Depends:
     R (>= 3.5.0)
 Imports: 
     rmarkdown,
+    stats,
     utils
 Config/roxygen2/version: 8.1.0

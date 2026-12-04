@@ -43,18 +43,26 @@ pkgFilename <- paste0('NACCADRC_', packageVersion('NACCADRC'), '.tar.gz')
 
 ## CLARiTI imaging distributions
 
+Hippocampal volumes in the figures are adjusted for intracranial volume
+(ICV) and MRI pipeline (`HIPPOCAMPUS_ICV`): the volume a participant
+would have at the median ICV, on the SCAN/CLARiTI (FreeSurfer) scale. The
+adjustment is estimated separately for legacy mixed protocol and
+SCAN/CLARiTI scans in cognitively normal participants (volume on ICV and
+age), so age-related loss is kept. The tables show both raw and adjusted
+volumes.
+
 ```{r fig-clariti-imaging}
 #| code-fold: true
-#| fig-cap: "Imaging summaries of CLARiTI completers (participants with UDS diagnosis, SCAN/CLARiTI MRI, amyloid PET, and tau PET) by diagnosis at the CLARiTI visit: amyloid PET (CL), tau PET (SUVR, harmonized across tracers by ComBat), hippocampal volume (cm$^3$), and WMH volume (log$_{10}$ cm$^3$). Dashed lines: A/T/V cut-offs (25 CL, 1.40 SUVR, WMH top quartile)."
+#| fig-cap: "Imaging summaries of CLARiTI completers (participants with UDS diagnosis, SCAN/CLARiTI MRI, amyloid PET, and tau PET) by diagnosis at the CLARiTI visit: amyloid PET (CL), tau PET (SUVR, on the flortaucipir scale), hippocampal volume adjusted for ICV (cm$^3$), and WMH volume (log$_{10}$ cm$^3$). Dashed lines: A/T/V cut-offs (25 CL, 1.40 SUVR, WMH top quartile)."
 
-plot_clariti_imaging(dd_cross, complete_only = TRUE)
+plot_clariti_imaging(dd_cross, complete_only = TRUE, hipp_var = "HIPPOCAMPUS_ICV")
 ```
 
 ```{r fig-clariti-imaging-all}
 #| code-fold: true
 #| fig-cap: "Imaging summaries of all CLARiTI participants with each measure, by diagnosis at the CLARiTI visit (n per group under each violin). Dashed lines: A/T/V cut-offs."
 
-plot_clariti_imaging(dd_cross)
+plot_clariti_imaging(dd_cross, hipp_var = "HIPPOCAMPUS_ICV")
 ```
 
 ## Bar charts
@@ -149,10 +157,10 @@ plot_upset(dd_upset)
 #| code-fold: true
 
 tmp <- dd %>% 
-  select(NACCID, CENTILOIDS, HIPPOCAMPUS, Tau_PET_ComBat) %>%
+  select(NACCID, CENTILOIDS, HIPPOCAMPUS, Tau_PET_FTP) %>%
   rename(
     `Amyloid PET` = CENTILOIDS, `Volumetric MRI` = HIPPOCAMPUS, 
-    `Tau PET` = Tau_PET_ComBat) %>%
+    `Tau PET` = Tau_PET_FTP) %>%
   group_by(NACCID) %>%
   pivot_longer(`Amyloid PET`:`Tau PET`) %>%
   filter(!is.na(value)) %>%
@@ -173,10 +181,10 @@ with(tmp, table(Type, `Serial scans`)) %>%
 
 dd %>% 
   select(NACCID, Age, Etiology, NACCUDSD, NACCETPR,
-    CENTILOIDS, HIPPOCAMPUS, Tau_PET_ComBat) %>%
+    CENTILOIDS, HIPPOCAMPUS, Tau_PET_FTP) %>%
   rename(
     `Amyloid PET` = CENTILOIDS, `Volumetric MRI` = HIPPOCAMPUS, 
-    `Tau PET` = Tau_PET_ComBat) %>%
+    `Tau PET` = Tau_PET_FTP) %>%
   pivot_longer(`Amyloid PET`:`Tau PET`) %>%
   filter(!is.na(value), !is.na(Age), !is.na(NACCUDSD)) %>%
   mutate(Type = factor(name, levels = c(
@@ -209,7 +217,7 @@ tbl_summary(
   data = dd_cross %>% filter(Cohort == 'CLARiTI') %>%
     mutate(across(where(is.factor), fct_drop)),
   by = NACCUDSD,
-  include = c("CLARiTI EDC", "Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "A_status", "Tau_PET", "Tau_PET_ComBat", "T_status", "Tau_TRACER", "HIPPOCAMPUS", "WMH", "V_status", "ATV", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
+  include = c("CLARiTI EDC", "Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "A_status", "Tau_PET", "Tau_PET_FTP", "T_status", "Tau_TRACER", "HIPPOCAMPUS", "HIPPOCAMPUS_ICV", "WMH", "V_status", "ATV", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
   type = all_continuous() ~ "continuous2",
   statistic = list(
     all_continuous() ~ c(
@@ -222,7 +230,7 @@ tbl_summary(
   missing_text = "(Missing)") %>%
   add_overall(last = TRUE) %>%
   add_stat_label(label = all_continuous2() ~ c("Mean (SD)", "Median (Q1, Q3)", "Range")) %>%
-  modify_caption(caption = paste0("Characteristics of CLARiTI participants by UDS diagnosis at the visit closest to the CLARiTI visit (first consent date). Note CLARiTI participants are those with a NACCID in clariti_edc or any of the CLARiTI imaging summary files. Amyloid status: SCAN/CLARiTI positivity from tracer-specific thresholds on the GAAIN summary cortical SUVR (not a visual read). A/T/V: amyloid PET >= 25 CL; ComBat-harmonized meta-temporal tau PET >= 1.40 SUVR; WMH in the top quartile of SCAN/CLARiTI participants (", sprintf("%.1f", atv_cutoffs[["wmh_cc"]]), " cm3). A/T/V profile for participants with all three measures.")) %>%
+  modify_caption(caption = paste0("Characteristics of CLARiTI participants by UDS diagnosis at the visit closest to the CLARiTI visit (first consent date). Note CLARiTI participants are those with a NACCID in clariti_edc or any of the CLARiTI imaging summary files. Amyloid status: SCAN/CLARiTI positivity from tracer-specific thresholds on the GAAIN summary cortical SUVR (not a visual read). A/T/V: amyloid PET >= 25 CL; meta-temporal tau PET on the flortaucipir scale >= 1.40 SUVR; WMH in the top quartile of SCAN/CLARiTI participants (", sprintf("%.1f", atv_cutoffs[["wmh_cc"]]), " cm3). A/T/V profile for participants with all three measures.")) %>%
   modify_footnote_header(
     footnote = "n (%) within diagnosis (column)",
     columns = all_stat_cols(),
@@ -240,7 +248,7 @@ tbl_summary(
     filter(Cohort != 'UDS only') %>%
     mutate(across(where(is.factor), fct_drop)),
   by = NACCUDSD,
-  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
+  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "HIPPOCAMPUS_ICV", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
   type = all_continuous() ~ "continuous2",
   statistic = list(all_continuous() ~ c(
     "{mean} ({sd})",
@@ -269,7 +277,7 @@ tbl_summary(
   data = dd_cross %>%
     mutate(across(where(is.factor), fct_drop)),
   by = NACCUDSD,
-  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
+  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "HIPPOCAMPUS_ICV", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
   type = all_continuous() ~ "continuous2",
   statistic = list(all_continuous() ~ c(
     "{mean} ({sd})",
@@ -298,7 +306,7 @@ tbl_summary(
   data = dd_cross %>% filter(!is.na(HIPPOCAMPUS)) %>%
     mutate(across(where(is.factor), fct_drop)),
   by = NACCUDSD,
-  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
+  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "HIPPOCAMPUS_ICV", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
   type = all_continuous() ~ "continuous2",
   statistic = list(all_continuous() ~ c(
     "{mean} ({sd})",
@@ -329,7 +337,7 @@ tbl_summary(
   data = dd_cross %>% filter(!is.na(Tau_PET)) %>%
     mutate(across(where(is.factor), fct_drop)),
   by = NACCUDSD,
-  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
+  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "HIPPOCAMPUS_ICV", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
   type = all_continuous() ~ "continuous2",
   statistic = list(all_continuous() ~ c(
     "{mean} ({sd})",
@@ -358,7 +366,7 @@ tbl_summary(
   data = dd_cross %>% filter(!is.na(CENTILOIDS)) %>%
     mutate(across(where(is.factor), fct_drop)),
   by = NACCUDSD,
-  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
+  include = c("Etiology", "Age", "SEX", "EDUC", "RACE", "HISPANIC", "AMYLOID_STATUS", "CENTILOIDS", "HIPPOCAMPUS", "HIPPOCAMPUS_ICV", "Tau_PET", "Tau_TRACER", "PHC_MEM", "PHC_EXF", "PHC_LAN"),
   type = all_continuous() ~ "continuous2",
   statistic = list(all_continuous() ~ c(
     "{mean} ({sd})",
@@ -404,16 +412,16 @@ plot_spaghetti(dd, value = "CENTILOIDS", project = "Amyloid_PROJECT",
 #| code-fold: true
 #| fig-cap: "Spaghetti plot of tau PET."
 
-plot_spaghetti(dd, value = "Tau_PET_ComBat", project = "Tau_PROJECT",
+plot_spaghetti(dd, value = "Tau_PET_FTP", project = "Tau_PROJECT",
   ylab = 'Tau PET (MTL SUVR)')
 ```
 
 ```{r Spaghetti-hippocampus}
 #| code-fold: true
-#| fig-cap: "Spaghetti plot of hippocampal volumes."
+#| fig-cap: "Spaghetti plot of hippocampal volumes, adjusted for ICV and MRI pipeline."
 
-plot_spaghetti(dd, value = "HIPPOCAMPUS", project = "MRI_PROJECT",
-  ylab = 'Hippocampal volume')
+plot_spaghetti(dd, value = "HIPPOCAMPUS_ICV", project = "MRI_PROJECT",
+  ylab = 'Hippocampal volume, ICV-adjusted (cm3)')
 ```
 
 ```{r Spaghetti-cog}
@@ -461,28 +469,35 @@ plot_spaghetti_clariti(dd, value = "CENTILOIDS", project = "Amyloid_PROJECT",
 #| code-fold: true
 #| fig-cap: "Tau PET of CLARiTI participants by years from the CLARiTI visit."
 
-plot_spaghetti_clariti(dd, value = "Tau_PET_ComBat", project = "Tau_PROJECT",
+plot_spaghetti_clariti(dd, value = "Tau_PET_FTP", project = "Tau_PROJECT",
   ylab = 'Tau PET (MTL SUVR)')
 ```
 
 ```{r Spaghetti-clariti-hippocampus}
 #| code-fold: true
-#| fig-cap: "Hippocampal volumes of CLARiTI participants by years from the CLARiTI visit."
+#| fig-cap: "Hippocampal volumes of CLARiTI participants, adjusted for ICV and MRI pipeline, by years from the CLARiTI visit."
 
-plot_spaghetti_clariti(dd, value = "HIPPOCAMPUS", project = "MRI_PROJECT",
-  ylab = 'Hippocampal volume (cm3)')
+plot_spaghetti_clariti(dd, value = "HIPPOCAMPUS_ICV", project = "MRI_PROJECT",
+  ylab = 'Hippocampal volume, ICV-adjusted (cm3)')
 ```
 
-## ComBat Harmonization of tau PET (tracers)
+## Tau PET on the flortaucipir scale
 
-```{r tau-PET-ComBat}
+`METATEMPORALSUVR_FTP` in `taupetnpdka` puts MK6240 meta-temporal SUVR on the
+flortaucipir scale by case-mix-weighted equipercentile linking: MK6240 scans
+are weighted to match the flortaucipir scans on age, sex, APOE e4, diagnosis
+and amyloid PET Centiloids before their quantiles are matched. See
+`?harmonize_tau` and `?equipercentile_link`.
+
+```{r tau-PET-FTP}
 #| code-fold: true
-#| fig-cap: "ComBat transformed versus raw Tau PET data by tracer."
+#| fig-cap: "Tau PET meta-temporal SUVR on the flortaucipir scale versus raw SUVR, by tracer. Flortaucipir values are unchanged."
 
-ggplot(dd %>% filter(!is.na(Tau_PET_ComBat)), 
-  aes(x = Tau_PET, y = Tau_PET_ComBat, color = Tau_TRACER)) +
+ggplot(dd %>% filter(!is.na(Tau_PET_FTP)), 
+  aes(x = Tau_PET, y = Tau_PET_FTP, color = Tau_TRACER)) +
   geom_point() +
-  geom_abline(intercept = 0, slope = 1, linetype = 'dashed')
+  geom_abline(intercept = 0, slope = 1, linetype = 'dashed') +
+  labs(x = 'Raw SUVR', y = 'SUVR, flortaucipir scale', color = 'Tracer')
 ```
 
 # Publishing with NACC Data

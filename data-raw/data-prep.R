@@ -660,6 +660,27 @@ uds_ftldlbd <- add_labels(uds_ftldlbd, "uds_ftldlbd")
 
 usethis::use_data(uds_ftldlbd, overwrite = TRUE, compress = "xz")
 
+## taupetnpdka: meta-temporal SUVR on the flortaucipir scale ----
+# Case-mix-weighted equipercentile linking of MK6240 to flortaucipir; see
+# ?harmonize_tau and ?equipercentile_link (R/harmonize.R). Replaces the ComBat
+# harmonization formerly in vignettes/_basic-summaries-data.qmd, which made
+# participants who switched tracer appear to jump. Needs taupetnpdka and
+# amyloidpetgaain with TRACER coded by name, and uds_ftldlbd with NACCUDSD
+# coded and BIRTHDATE (all above). Linking QC is written to reports/qc below.
+source(file.path("..", "R", "harmonize.R"))
+taupetnpdka <- harmonize_tau(taupetnpdka, amyloidpetgaain, uds_ftldlbd)
+tau_linking <- attr(taupetnpdka, "linking")
+attr(taupetnpdka, "linking") <- NULL
+
+data_dictionary <- data_dictionary %>%
+  filter(!(DataName == "taupetnpdka" & VariableName == "METATEMPORALSUVR_FTP")) %>%
+  bind_rows(tibble(DataName = "taupetnpdka", VariableName = "METATEMPORALSUVR_FTP",
+    ShortDescriptor = paste("Meta temporal SUVR on the flortaucipir scale",
+      "(case-mix-weighted equipercentile linking; see ?harmonize_tau)"),
+    Dictionary = "derived in data-raw/data-prep.R"))
+taupetnpdka <- add_labels(taupetnpdka, "taupetnpdka")
+usethis::use_data(taupetnpdka, overwrite = TRUE, compress = "xz")
+
 View(file_manifest)
 usethis::use_data(file_manifest, overwrite = TRUE, compress = "xz")
 View(data_dictionary)
@@ -823,6 +844,10 @@ amyloidpetgaain %>% filter(PROJECT == 'CLARITI' & !NACCID %in% clariti_edc$NACCI
 taupetnpdka %>% filter(PROJECT == 'CLARITI' & !NACCID %in% clariti_edc$NACCID) %>%
   select(NACCID, LONIUID, SCANDATE, PROCESSDATE) %>%
   write_qc("taupetnpdka_clariti_no_edc.csv")
+
+# tau PET tracer linking: weight summary and matched quantiles per tracer
+write_qc(tau_linking$weights, "taupetnpdka_linking_weights.csv")
+write_qc(tau_linking$pairs, "taupetnpdka_linking_quantiles.csv")
 
 # Build ----
 
