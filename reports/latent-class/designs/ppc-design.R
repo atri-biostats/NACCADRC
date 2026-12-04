@@ -259,7 +259,7 @@ design_ppc <- function(fit, d, K, n_rep = 200, seed = 20261106, class_from = c("
 # Cached predictive checks for a design fit (designs/ppc/<design>_K<K>.RDS);
 # path: the fit to use (defaults to the design's final fit)
 design_ppc_cached <- function(id, K, path = design_fit_path(id, K), n_rep = 200) {
-  out <- file.path("designs", "ppc", paste0(id, "_K", K, ".RDS"))
+  out <- file.path(ppc_dir, paste0(id, "_K", K, ".RDS"))
   if (file.exists(out) && file.mtime(out) > file.mtime(path)) return(readRDS(out))
   dir.create(dirname(out), showWarnings = FALSE)
   res <- design_ppc(readRDS(path), parse_design(id), K, n_rep = n_rep)

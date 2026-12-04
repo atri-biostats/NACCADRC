@@ -96,7 +96,8 @@ res <- map_dfr(set_names(designs), function(id) {
   mutate(design = factor(design, designs),
     Outcome = factor(Outcome, c("Hippocampal atrophy", "Amyloid PET", "Tau PET", "Memory", "Executive function")),
     gap_bin = cut(gap, c(0, 1.5, 3, Inf), labels = c("<1.5 y", "1.5-3 y", "3+ y")))
-saveRDS(res, file.path("designs", "ppc", sprintf("last-visit_K%d.RDS", K)))
+dir.create(ppc_dir, showWarnings = FALSE, recursive = TRUE)
+saveRDS(res, file.path(ppc_dir, sprintf("last-visit_K%d.RDS", K)))
 
 ref <- tail(designs, 1)
 cat("\n== Mean log predictive density per held-out value; difference from", ref,

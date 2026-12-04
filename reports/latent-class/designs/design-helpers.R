@@ -82,7 +82,11 @@ patch_mpjlcmm <- function() {
   f
 }
 mpjlcmm <- patch_mpjlcmm()
-design_dir <- file.path("designs", "fits")
+# Fit and PPC folders. LC_FITS selects a separate set, e.g. LC_FITS=fits-ftp
+# for fits on tau PET on the flortaucipir scale (designs/fits-ftp/, with PPC
+# caches in designs/ppc-ftp/); unset, designs/fits/ and designs/ppc/ (ComBat tau).
+design_dir <- file.path("designs", Sys.getenv("LC_FITS", "fits"))
+ppc_dir <- file.path("designs", sub("^fits", "ppc", Sys.getenv("LC_FITS", "fits")))
 
 # Age at entry: each participant's first assessment in the modeled data (any
 # outcome). age0_dec is in decades from 70. The spline basis uses
