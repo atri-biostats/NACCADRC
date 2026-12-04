@@ -160,9 +160,15 @@ package's shared data preparation (`vignettes/_basic-summaries-data.qmd`):
 
 - **Hippocampal atrophy:** hippocampal volume from SCAN/CLARiTI MRI
   (`HIPPOCAMPUS`) and legacy mixed protocol MRI (`HIPPOVOL`), with
-  implausible volumes (< 1.5 cm$^3$) removed; adjusted for intracranial
-  volume (`ESTIMATEDTOTALINTRACRANIALVOL`/1000 or `NACCICV`, cm$^3$),
-  Z-scored, and sign flipped so higher values mean more atrophy.
+  implausible volumes (< 1.5 cm$^3$) removed; adjusted for each scan's
+  intracranial volume (`ESTIMATEDTOTALINTRACRANIALVOL`/1000 or `NACCICV`,
+  cm$^3$), Z-scored, and sign flipped so higher values mean more atrophy.
+  The ICV adjustment is estimated separately for each MRI source (legacy
+  vs SCAN/CLARiTI) in cognitively normal participants' first scans
+  (volume on ICV and age), and each scan's adjusted volume is its residual
+  from its source's expectation at its own ICV and age 70. A single slope
+  pooled over all scans and diagnoses under-corrected for ICV and left
+  women with spuriously smaller adjusted volumes.
 - **Amyloid PET:** centiloids, latest processing per scan, SCAN, CLARiTI, and
   legacy mixed protocol.
 - **Tau PET:** meta-temporal SUVR harmonized across tracers by ComBat.
@@ -178,8 +184,17 @@ clariti_ids <- unique(clariti_edc$NACCID)
 
 ddl_atn_union <- readRDS('clariti-long-atn-union-data.RDS')
 ddl <- ddl_atn_union %>%
-  # e3e3 (the most common genotype) as the reference for class membership
-  mutate(APOE = forcats::fct_relevel(APOE, "e3e3"))
+  mutate(
+    APOE = forcats::fct_relevel(APOE, "e3e3"),
+    # APOE groups for class membership (e3e3 reference). Single genotypes
+    # are too sparse: with 30 e2e2 participants, an e2e2 effect for a class
+    # with almost no e2e2 members has no finite maximum likelihood estimate.
+    APOE_group = case_when(
+      APOE == "e3e3" ~ "e3e3",
+      APOE %in% c("e2e2", "e3e2") ~ "e2 carrier",
+      APOE %in% c("e3e4", "e4e2") ~ "e4 heterozygote",
+      APOE == "e4e4" ~ "e4e4") %>%
+      factor(levels = c("e3e3", "e2 carrier", "e4 heterozygote", "e4e4")))
 ```
 
 ## Standardizing outcomes to a common severity scale
@@ -266,13 +281,15 @@ from how much longitudinal data each outcome has (@tbl-outcome-coverage).
 
 ```{r}
 #| label: spec-grid
-# Search settings per K. K = 2 and 3 were fit with one 50-start search;
-# K = 4 uses two independent 15-start searches whose agreement is checked
-# (@sec-stage1). K = 1 has a single solution and needs no search.
+# Search settings per K: independent 11-start searches (one round on 11
+# cores) whose agreement is checked (@sec-stage1): two for K = 2 and 3,
+# three for K = 4 and 5, where local optima are more likely (in the first
+# analysis, one of two K = 3 searches missed the best solution). K = 1 has
+# a single solution and needs no search.
 spec_grid <- tibble::tibble(
-  K        = 1:4,
-  n_starts = c(NA, 50, 50, 15),
-  n_runs   = c(1, 1, 1, 2)) %>%
+  K        = 1:5,
+  n_starts = c(NA, 11, 11, 11, 11),
+  n_runs   = c(1, 2, 2, 3, 3)) %>%
   mutate(model_id = paste0("mpjlcmm_K", K))
 ```
 
@@ -304,17 +321,45 @@ random effects. The latent class is the only link between outcomes: given
 the class, the $J$ outcome processes are independent. This is
 `lcmm::mpjlcmm()` with one `hlme()` sub-model per outcome.
 
-Each outcome's sub-model is matched to its data (@tbl-outcome-coverage):
-amyloid and tau PET are mostly single scans (about 85% of participants), so
-they get a random intercept only and a 2-df spline; hippocampal atrophy,
-memory, and executive function have repeated measures for many participants
-and get a random intercept and slope on age and a 3-df spline.
+Every outcome's class-specific age trajectory is a natural cubic spline
+with 2 degrees of freedom, with knots at the 10th, 50th, and 90th
+percentiles of observed age (a 3-knot restricted cubic spline): flexible
+enough for acceleration with age, but with little room to bend back on
+itself, and linear beyond the outer knots. Two earlier specifications were
+abandoned. A 3-df spline with default knots gave an implausible U-shaped
+memory trajectory in one class, driven by sparse data at younger ages. A
+2-df spline with default boundary knots at the age extremes (21 and 105)
+did not converge at $K = 3$: with the intercept defined at age 21, far from
+nearly all data, the intercepts and spline coefficients were almost
+collinear (non-invertible Hessian). Monotone
+trajectories cannot be imposed in `lcmm` (fixed effects cannot be
+sign-constrained), so monotonicity of the fitted trajectories is checked
+after fitting instead. Random effects are matched to each outcome's data
+(@tbl-outcome-coverage): amyloid and tau PET are mostly single scans
+(about 85% of participants), so they get a random intercept only;
+hippocampal atrophy, memory, and executive function have repeated measures
+for many participants and get a random intercept and slope on age.
+
+Memory and executive function also include a practice-effect indicator
+(retest: 1 if the participant had an earlier assessment of that outcome, 0
+at the first), with a common effect across classes. Without it, the
+2-df model with percentile knots still gave the
+largest (mostly healthy) class a memory trajectory that improved from age
+50 to 70. Observed class means were flat over those ages, but younger
+unimpaired participants improved on retesting (by about 0.14 Z from first
+to second visit under age 60, fading to none by age 80), and an age-only
+trajectory absorbs that within-person improvement as an age effect. The
+plotted trajectories are at the first-assessment level (retest = 0).
 
 ## Class membership model
 
-Class membership follows a multinomial logistic regression on APOE genotype
-(`classmb = ~ APOE`, reference genotype e3e3), with class 1 as the reference
-class.
+Class membership follows a multinomial logistic regression on APOE group
+(`classmb = ~ APOE_group`): e3e3 (reference), e2 carrier (e2e2, e3e2), e4
+heterozygote (e3e4, e4e2), and e4e4, with the last class as the reference
+class. Individual genotypes are not used because e2e2 is too rare (30
+participants): when a class has almost no e2e2 members, its e2e2 effect has
+no finite maximum likelihood estimate, which prevented convergence at
+$K = 3$.
 
 ## Local optima and multiple starting values {#sec-methods-optima}
 
@@ -322,6 +367,14 @@ The likelihood of a $K$-class mixture is multimodal, so a single
 optimization can stop at a local maximum. For each $K \ge 2$,
 `lcmm::gridsearch()` runs a short optimization from many random
 perturbations of the $K = 1$ joint fit and fully optimizes the best start.
+
+Random-start searches did not always find the best solution. In this
+analysis, the first $K = 3$ search converged to a solution 234
+log-likelihood points worse than the earlier analysis's $K = 3$ estimates
+(pooled ICV adjustment) evaluated on these data without optimization. For
+$K \ge 3$, an additional seeded run (`fit-seeded.R`) therefore fully
+optimizes from the earlier analysis's estimates for the same $K$, and the
+reported model is the best of the random searches and the seeded run.
 
 ## Estimation
 
@@ -352,10 +405,10 @@ participants into classes.
 # rows where its outcome is observed.
 build_wide_data <- function(ddl_qz) {
   ddl_qz %>%
-    transmute(id, outcome, age, SEX, APOE, EDUC, Z,
+    transmute(id, outcome, age, SEX, APOE, APOE_group, EDUC, Z,
       outcome_lab = paste0("Z", outcome)) %>%
     tidyr::pivot_wider(
-      id_cols = c(id, age, SEX, APOE, EDUC),
+      id_cols = c(id, age, SEX, APOE, APOE_group, EDUC),
       names_from = outcome_lab,
       values_from = Z,
       values_fn = ~ mean(.x, na.rm = TRUE)
@@ -370,13 +423,31 @@ stopifnot(nrow(wide_qz) == nrow(distinct(wide_qz, id, age)))
 age_center <- mean(wide_qz$age, na.rm = TRUE)
 wide_qz <- wide_qz %>% mutate(age_c = age - age_center)
 
+# Practice-effect indicators for the cognitive outcomes: retest<j> = 1 when
+# the participant has an earlier observation of outcome j (rows are sorted
+# by id and age), 0 at the first assessment.
+wide_qz <- wide_qz %>%
+  group_by(id) %>%
+  mutate(across(c(Z4, Z5), ~ as.numeric(lag(cumsum(!is.na(.x)), default = 0) > 0),
+    .names = "retest{sub('Z', '', .col)}")) %>%
+  ungroup()
+
 # Natural spline bases computed once and stored as columns. Calling ns()
 # inside a model formula recomputes the knots on any newdata passed to
 # predictY(), giving wrong predicted trajectories; these basis objects are
 # reused for prediction instead (add_age_basis()).
+# Knots at Harrell's restricted cubic spline percentiles of observed age
+# (3 knots: 10/50/90; 4 knots: 5/35/65/95) rather than ns()'s default
+# boundary knots at the age extremes (21 and 105), where data are very
+# sparse. Beyond the outer knots the trajectories are linear, so sparse
+# tails cannot turn them around, and the intercept (basis = 0 at the lower
+# boundary knot) describes a class at an age with data.
+spline_knots <- function(p) unname(quantile(wide_qz$age_c, p, na.rm = TRUE))
 age_basis <- list(
-  ns2 = splines::ns(wide_qz$age_c, df = 2),
-  ns3 = splines::ns(wide_qz$age_c, df = 3))
+  ns2 = splines::ns(wide_qz$age_c, knots = spline_knots(0.5),
+    Boundary.knots = spline_knots(c(0.10, 0.90))),
+  ns3 = splines::ns(wide_qz$age_c, knots = spline_knots(c(0.35, 0.65)),
+    Boundary.knots = spline_knots(c(0.05, 0.95))))
 
 add_age_basis <- function(data) {
   for (nm in names(age_basis)) {
@@ -418,18 +489,18 @@ kable(outcome_coverage, digits = 1)
 # One hlme() sub-model per outcome (@sec-methods-model). spline: which age
 # basis; random: random-effects formula.
 outcome_specs <- tibble::tribble(
-  ~outcome, ~spline, ~random,
-  1,        "ns3",   "~ 1 + age_c",   # hippocampal atrophy
-  2,        "ns2",   "~ 1",           # amyloid PET: mostly single scans
-  3,        "ns2",   "~ 1",           # tau PET: mostly single scans
-  4,        "ns3",   "~ 1 + age_c",   # memory
-  5,        "ns3",   "~ 1 + age_c"    # executive function
+  ~outcome, ~spline, ~random,       ~extra,
+  1,        "ns2",   "~ 1 + age_c",   "",            # hippocampal atrophy
+  2,        "ns2",   "~ 1",           "",            # amyloid PET: mostly single scans
+  3,        "ns2",   "~ 1",           "",            # tau PET: mostly single scans
+  4,        "ns2",   "~ 1 + age_c",   " + retest4",  # memory: practice effect
+  5,        "ns2",   "~ 1 + age_c",   " + retest5"   # executive function: practice effect
 ) %>%
   mutate(
     y = paste0("Z", outcome),
     basis_terms = map_chr(spline, ~ paste(
       grep(paste0("^", .x, "_"), names(wide_qz), value = TRUE), collapse = " + ")),
-    fixed = paste(y, "~", basis_terms, "+ SEX + EDUC"),
+    fixed = paste0(y, " ~ ", basis_terms, " + SEX + EDUC", extra),
     mixture = paste("~", basis_terms))
 
 # hlme() sub-model for one outcome. K = 1: fitted. K >= 2: an unfitted
@@ -442,13 +513,16 @@ outcome_model <- function(spec, K, m1_outcome = NULL) {
   fixed <- as.formula(spec$fixed)
   mixture <- as.formula(spec$mixture)
   random_f <- as.formula(spec$random)
+  # serial correlation (cor = BM(...)), designs/design-helpers.R; NULL otherwise
+  cor_f <- if ("cor" %in% names(spec) && nzchar(spec$cor)) str2lang(spec$cor) else NULL
   if (K == 1) {
-    fit <- eval(bquote(hlme(fixed = .(fixed), random = .(random_f),
+    fit <- eval(bquote(hlme(fixed = .(fixed), random = .(random_f), cor = .(cor_f),
       subject = "id", data = wide_qz, maxiter = 500, verbose = FALSE)))
     check_converged(fit, paste0(spec$y, "_K1"))
   } else {
     eval(bquote(hlme(fixed = .(fixed), mixture = .(mixture),
-      random = .(random_f), subject = "id", ng = .(K), data = wide_qz,
+      random = .(random_f), cor = .(cor_f), subject = "id", ng = .(K),
+      nwg = .("nwg" %in% names(spec) && isTRUE(spec$nwg)), data = wide_qz,   # nwg: designs/design-helpers.R
       B = random(.(m1_outcome)), maxiter = 0, verbose = FALSE)))
   }
 }
@@ -499,18 +573,26 @@ fit_or_load <- function(path, expr) {
   fit
 }
 
-# One gridsearch() for K >= 2: random starts perturbing the K = 1 joint
-# fit (j1), short searches on n_cores workers, then a full optimization of
-# the best start.
-run_gridsearch <- function(K, n_starts, n_cores, m1, j1) {
+# One search for K >= 2, in two steps:
+# 1. gridsearch(): random starts perturbing the K = 1 joint fit (j1), 30
+#    iterations each on n_cores workers. Its own final estimation is cut to
+#    one iteration, since it would run on a single core.
+# 2. Full optimization from the best start with mpjlcmm(nproc = n_cores),
+#    which spreads the derivative computations across cores; verbose shows
+#    each iteration.
+run_gridsearch <- function(K, n_starts, n_cores, m1, j1, final_maxiter = 200) {
   longitudinal <- as.call(c(as.name("list"),
     lapply(make_templates(K, m1), as.name)))
-  eval(bquote(gridsearch(rep = .(n_starts), maxiter = 30, minit = j1,
+  search <- eval(bquote(gridsearch(rep = .(n_starts), maxiter = 30, minit = j1,
     cl = .(n_cores),
     mpjlcmm(longitudinal = .(longitudinal), subject = "id", ng = .(K),
-      # verbose = TRUE shows the final estimation's iterations; the search
-      # runs on the workers print nowhere (or to the console if serial)
-      classmb = ~ APOE, data = wide_qz, maxiter = 500, verbose = TRUE))))
+      classmb = ~ APOE_group, data = wide_qz, maxiter = 1, verbose = FALSE))))
+  message("Search done (best log-likelihood after 30 iterations: ",
+    round(search$loglik, 1), "); full optimization from the best start")
+  eval(bquote(mpjlcmm(longitudinal = .(longitudinal), subject = "id",
+    ng = .(K), classmb = ~ APOE_group, data = wide_qz, B = .(search$best),
+    maxiter = .(final_maxiter), nproc = .(if (is.null(n_cores)) 1 else n_cores),
+    verbose = TRUE)))
 }
 
 # n_runs > 1: repeat the search n_runs times (each cached as
@@ -519,7 +601,8 @@ run_gridsearch <- function(K, n_starts, n_cores, m1, j1) {
 # workers, each run draws different random starts regardless of seed.
 # n_cores: worker processes for gridsearch(); NULL runs serially.
 fit_or_load_mpjlcmm <- function(model_id, K, n_starts = 50, n_runs = 1,
-  seed = 20260101, n_cores = max(1, parallel::detectCores() - 1)) {
+  seed = 20260101, n_cores = max(1, parallel::detectCores() - 1),
+  final_maxiter = 200) {
   path <- file.path("fits", paste0(model_id, ".RDS"))
   if (file.exists(path)) return(readRDS(path))
   set.seed(seed)
@@ -538,15 +621,20 @@ fit_or_load_mpjlcmm <- function(model_id, K, n_starts = 50, n_runs = 1,
 
     run_paths <- if (n_runs == 1) path else
       file.path("fits", paste0(model_id, "_run", seq_len(n_runs), ".RDS"))
+    # A run that fails to converge is reported but does not stop the
+    # remaining runs; the best converged run is kept.
     runs <- purrr::map(seq_along(run_paths), function(r) {
       if (file.exists(run_paths[r])) return(readRDS(run_paths[r]))
       set.seed(seed + r)
-      fit_r <- run_gridsearch(K, n_starts, n_cores, m1, j1)
-      check_converged(fit_r, basename(run_paths[r]),
-        unconverged_path = sub("\\.RDS$", "_unconverged.RDS", run_paths[r]))
-      saveRDS(fit_r, run_paths[r])
-      fit_r
-    })
+      tryCatch({
+        fit_r <- run_gridsearch(K, n_starts, n_cores, m1, j1, final_maxiter)
+        check_converged(fit_r, basename(run_paths[r]),
+          unconverged_path = sub("\\.RDS$", "_unconverged.RDS", run_paths[r]))
+        saveRDS(fit_r, run_paths[r])
+        fit_r
+      }, error = function(e) { message(conditionMessage(e)); NULL })
+    }) %>% purrr::compact()
+    if (length(runs) == 0) stop(model_id, ": no run converged")
     fit <- runs[[which.max(purrr::map_dbl(runs, "loglik"))]]
   }
   saveRDS(fit, path)
@@ -725,7 +813,7 @@ saveRDS(class_lookup, file.path("fits", "class_lookup_final.RDS"))
 #| label: tbl-baseline-by-class
 #| tbl-cap: "Characteristics of participants by modal latent class (best-fitting model)."
 dd_subject <- ddl %>%
-  select(id, NACCID, Dx, age0, RACE, SEX, EDUC, HISPANIC, APOE) %>%
+  select(id, NACCID, Dx, age0, RACE, SEX, EDUC, HISPANIC, APOE, APOE_group) %>%
   distinct() %>%
   mutate(CLARiTI = if_else(NACCID %in% clariti_ids, "Yes", "No"))
 
@@ -745,7 +833,7 @@ dd_subject_class <- dd_subject %>%
 gtsummary::tbl_summary(
   data = dd_subject_class,
   by = latent_class,
-  include = c(Dx, age0, SEX, EDUC, RACE, HISPANIC, APOE, CLARiTI,
+  include = c(Dx, age0, SEX, EDUC, RACE, HISPANIC, APOE, APOE_group, CLARiTI,
     `Amyloid PET (CL)`, `Tau PET (SUVR)`, `Hipp. atrophy (Z-score)`, Memory, `Exec Function`),
   type = all_continuous() ~ "continuous2",
   statistic = list(
@@ -763,15 +851,19 @@ gtsummary::tbl_summary(
 
 ```{r}
 #| label: severity-trajectory-prep
-# update() returns the per-outcome hlme() sub-models with the joint
-# estimates; predictY() on each gives class-specific mean trajectories
-# (columns Ypred_class<k>, with lower./upper. bounds when draws = TRUE).
-# update() re-evaluates the fit's stored call, which names the sub-models
-# (m1 for K = 1, template_K<K>_Z<j> for K >= 2), so recreate them first.
-m1 <- load_m1()
-if (K_final > 1) invisible(make_templates(K_final, m1))
-sub_models <- update(fit_final)
-
+# Class-specific mean trajectories over age, population-averaged within each
+# class: sex and education contributions are averaged over the class's own
+# members (modal assignment), at the first assessment (retest = 0). The
+# model is linear in the covariates on the Z scale, so this equals the curve
+# at the class's mean covariate values: predictY() at a reference (most
+# common sex, mean education) plus a class-specific shift
+#   sum_c gamma_jc * (class mean of covariate c - reference value).
+# 95% confidence bands are from Monte Carlo draws of the estimates; the
+# shift uses the point estimates of the covariate effects. update() returns the per-outcome hlme()
+# sub-models with the joint estimates; predictY() on each gives columns
+# Ypred_class<k> (and lower./upper. bounds). update() re-evaluates the fit's
+# stored call, which names the sub-models (m1 for K = 1, template_K<K>_Z<j>
+# for K >= 2), so those are recreated first.
 age_grid <- seq(min(wide_qz$age, na.rm = TRUE), max(wide_qz$age, na.rm = TRUE), length.out = 100)
 ref_sex  <- names(sort(table(wide_qz$SEX), decreasing = TRUE))[1]
 ref_educ <- mean(wide_qz$EDUC, na.rm = TRUE)
@@ -779,39 +871,208 @@ ref_educ <- mean(wide_qz$EDUC, na.rm = TRUE)
 newdata_grid <- tibble(
   age_c = age_grid - age_center,
   SEX = factor(ref_sex, levels = levels(wide_qz$SEX)),
-  EDUC = ref_educ) %>%
+  EDUC = ref_educ,
+  # trajectories at the first-assessment level (no practice gain)
+  retest4 = 0, retest5 = 0) %>%
   add_age_basis()
 
-severity_summary_time <- map_dfr(seq_along(sub_models), function(j) {
-  pred <- predictY(sub_models[[j]], newdata = newdata_grid, var.time = "age_c",
-    draws = TRUE)
-  as_tibble(pred$pred) %>%
-    mutate(age = age_grid) %>%
-    pivot_longer(-age, names_to = "col", values_to = "value") %>%
+# Each class's curve for each outcome is limited to the 5th-95th percentiles
+# of that class's observed ages for that outcome (participants assigned by
+# maximum posterior probability), so curves are not extrapolated where a
+# class has little data.
+class_age_ranges <- function(fit) {
+  wide_qz %>%
+    select(id, age, all_of(outcome_specs$y)) %>%
+    pivot_longer(all_of(outcome_specs$y), names_to = "y", values_to = "Z") %>%
+    filter(!is.na(Z)) %>%
+    inner_join(fit$pprob %>% select(id, k = class), by = "id") %>%
+    mutate(outcome = as.numeric(sub("^Z", "", y))) %>%
+    group_by(k, outcome) %>%
+    summarise(age_lo = quantile(age, 0.05), age_hi = quantile(age, 0.95), .groups = "drop")
+}
+
+# Covariate effects (sex, education, retest) for each outcome, from a fit
+outcome_covariate_effects <- function(fit, K) {
+  b <- fit$best; nb <- names(b)
+  starts <- which(nb == if (K == 1) "intercept" else "intercept class1")
+  if (K > 1) starts <- starts[-1]
+  ends <- c(starts[-1] - 1, length(b))
+  map_dfr(seq_along(starts), function(j) {
+    p <- b[starts[j]:ends[j]]
+    rt <- grep("^retest", names(p), value = TRUE)
+    tibble(outcome = outcome_specs$outcome[j], y = outcome_specs$y[j],
+      g_female = unname(p["SEXFemale"]), g_educ = unname(p["EDUC"]),
+      g_retest = if (length(rt)) unname(p[rt]) else 0)
+  })
+}
+
+# Each class's covariate means (modal assignment)
+class_covariate_means <- function(fit, K) {
+  cls <- if (K == 1) tibble(id = fit$pprob$id, k = 1L) else tibble(id = fit$pprob$id, k = fit$pprob$class)
+  wide_qz %>% distinct(id, SEX, EDUC) %>% inner_join(cls, by = "id") %>%
+    group_by(k) %>% summarise(p_female = mean(SEX == "Female"), educ = mean(EDUC), .groups = "drop")
+}
+
+# Observations adjusted to their class's population-averaged reference:
+#   Z_adj = Z - (own sex, education, retest effects)
+#             + (class mean sex and education effects; retest = 0),
+# so they are on the same footing as class_trajectories() curves.
+observed_adjusted <- function(fit, K) {
+  eff <- outcome_covariate_effects(fit, K)
+  cm <- class_covariate_means(fit, K)
+  cls <- if (K == 1) tibble(id = fit$pprob$id, k = 1L) else tibble(id = fit$pprob$id, k = fit$pprob$class)
+  wide_qz %>%
+    select(id, age, SEX, EDUC, retest4, retest5, all_of(outcome_specs$y)) %>%
+    pivot_longer(all_of(outcome_specs$y), names_to = "y", values_to = "Z") %>%
+    filter(!is.na(Z)) %>%
+    left_join(eff, by = "y") %>%
+    inner_join(cls, by = "id") %>%
+    left_join(cm, by = "k") %>%
+    mutate(retest = case_when(y == "Z4" ~ retest4, y == "Z5" ~ retest5, TRUE ~ 0),
+      Z_adj = Z - (g_female * (SEX == "Female") + g_educ * EDUC + g_retest * retest) +
+        (g_female * p_female + g_educ * educ),
+      Q_adj = pnorm(Z_adj)) %>%
+    select(id, k, outcome, age, Z, Z_adj, Q_adj)
+}
+
+# Predictive checks for an mpjlcmm fit: simulate replicated data sets from
+# the fitted model at its estimates, for the observed participants, ages,
+# covariates, and visit pattern. Each replicate draws, for every
+# participant, a class from their APOE group's class probabilities, random
+# effects for each outcome (intercept, plus age slope where the sub-model
+# has one), and residual noise. Returns statistics per outcome for the
+# observed data and each replicate: by 5-year age bin (Z percentiles and
+# mean of Q = Phi(Z)), within-person change (OLS slope of Z on age for
+# participants with 2+ observations spanning 1+ year), and participant-level
+# mean Z.
+mpjlcmm_ppc <- function(fit, K, n_rep = 200, seed = 20261106) {
+  set.seed(seed)
+  b <- fit$best; nb <- names(b)
+  starts <- which(nb == if (K == 1) "intercept" else "intercept class1")
+  if (K > 1) starts <- starts[-1]
+  ends <- c(starts[-1] - 1, length(b))
+  person <- wide_qz %>% distinct(id, APOE_group) %>% arrange(id)
+  pi_mat <- if (K == 1) matrix(1, nrow(person), 1) else {
+    X <- model.matrix(~ APOE_group, person)
+    eta <- cbind(sapply(seq_len(K - 1), function(k)
+      drop(X %*% b[seq_len(starts[1] - 1)][grepl(paste0(" class", k, "$"), nb[seq_len(starts[1] - 1)])])), 0)
+    p <- exp(eta - apply(eta, 1, max)); p / rowSums(p)
+  }
+  d <- wide_qz %>%
+    select(id, age, age_c, SEX, EDUC, retest4, retest5, ns2_1, ns2_2, all_of(outcome_specs$y)) %>%
+    pivot_longer(all_of(outcome_specs$y), names_to = "y", values_to = "Z") %>%
+    filter(!is.na(Z)) %>%
+    mutate(j = match(y, outcome_specs$y), i = match(id, person$id),
+      retest = case_when(y == "Z4" ~ retest4, y == "Z5" ~ retest5, TRUE ~ 0)) %>%
+    arrange(i, j, age)
+  blk <- paste(d$i, d$j)
+  block <- match(blk, unique(blk)); nblock <- max(block)
+  block_i <- d$i[!duplicated(block)]; block_j <- d$j[!duplicated(block)]
+  # outcome parameters
+  par <- map(seq_along(starts), function(j) {
+    p <- b[starts[j]:ends[j]]; pn <- names(p); sfx <- if (K == 1) "" else paste0(" class", seq_len(K))
+    rt <- grep("^retest", pn, value = TRUE)
+    vc <- p[grepl("^varcov", pn)]
+    list(int = p[paste0("intercept", sfx)], b1 = p[paste0("ns2_1", sfx)], b2 = p[paste0("ns2_2", sfx)],
+      g_f = p["SEXFemale"], g_e = p["EDUC"], g_r = if (length(rt)) p[rt] else 0,
+      sigma = abs(p["stderr"]),
+      Sigma = if (length(vc) == 3) matrix(c(vc[1], vc[2], vc[2], vc[3]), 2) else matrix(vc[1], 1))
+  })
+  # sex, education, and practice effects, shared across classes
+  fixed_common <- map_dbl(par, "g_f")[d$j] * (d$SEX == "Female") +
+    map_dbl(par, "g_e")[d$j] * d$EDUC + map_dbl(par, "g_r")[d$j] * d$retest
+  sigma_obs <- map_dbl(par, "sigma")[d$j]
+  # within-person slope bookkeeping
+  n_b <- tabulate(block, nblock)
+  age_bar <- rowsum(d$age, block)[, 1] / n_b
+  ac <- d$age - age_bar[block]
+  Saa <- rowsum(ac^2, block)[, 1]
+  span <- tapply(d$age, block, function(x) diff(range(x)))
+  ok <- n_b >= 2 & span >= 1
+  bin <- cut(d$age, seq(40, 105, by = 5), right = FALSE)
+  stats <- function(Z) list(
+    by_age = tibble(j = d$j, bin = bin, Z = Z) %>% filter(!is.na(bin)) %>% group_by(j, bin) %>%
+      summarise(n = n(), meanQ = mean(pnorm(Z)), q10 = quantile(Z, 0.1), q50 = median(Z),
+        q90 = quantile(Z, 0.9), .groups = "drop"),
+    slopes = tibble(j = block_j[ok], s = (rowsum(ac * Z, block)[, 1] / Saa)[ok]) %>% group_by(j) %>%
+      summarise(q10 = quantile(s, 0.1), q25 = quantile(s, 0.25), q50 = median(s),
+        q75 = quantile(s, 0.75), q90 = quantile(s, 0.9), fast = mean(s > 0.1), .groups = "drop"),
+    level = tibble(j = block_j, m = rowsum(Z, block)[, 1] / n_b) %>% group_by(j) %>%
+      summarise(q10 = quantile(m, 0.1), q50 = median(m), q90 = quantile(m, 0.9), .groups = "drop"))
+  sim <- function() {
+    cls <- 1 + rowSums(runif(nrow(pi_mat)) > t(apply(pi_mat, 1, cumsum)))
+    c_obs <- cls[d$i]
+    mu <- numeric(nrow(d))
+    for (j in seq_along(par)) {
+      rows <- which(d$j == j); pj <- par[[j]]; k <- c_obs[rows]
+      mu[rows] <- pj$int[k] + pj$b1[k] * d$ns2_1[rows] + pj$b2[k] * d$ns2_2[rows]
+    }
+    # random effects per block
+    re <- matrix(0, nblock, 2)
+    for (j in seq_along(par)) {
+      bj <- which(block_j == j); S <- par[[j]]$Sigma
+      re[bj, seq_len(ncol(S))] <- matrix(rnorm(length(bj) * ncol(S)), ncol = ncol(S)) %*% chol(S)
+    }
+    mu + fixed_common + re[block, 1] + re[block, 2] * d$age_c + rnorm(nrow(d), 0, sigma_obs)
+  }
+  observed <- stats(d$Z)
+  reps <- map(seq_len(n_rep), ~ stats(sim()))
+  outcome_names <- c("Hippocampal atrophy", "Amyloid PET", "Tau PET", "Memory", "Executive function")[outcome_specs$outcome]
+  map(set_names(c("by_age", "slopes", "level")), function(part) list(
+    observed = observed[[part]] %>% mutate(Outcome = outcome_names[j]),
+    replicated = map_dfr(seq_along(reps), ~ mutate(reps[[.x]][[part]], draw = .x)) %>%
+      mutate(Outcome = outcome_names[j])))
+}
+
+class_trajectories <- function(fit, K) {
+  # shift from the predictY() reference to each class's mean covariates
+  shift <- tidyr::crossing(outcome_covariate_effects(fit, K), class_covariate_means(fit, K)) %>%
+    transmute(outcome, k, shift = g_female * (p_female - (ref_sex == "Female")) +
+      g_educ * (educ - ref_educ))
+  m1 <- load_m1()
+  assign("m1", m1, envir = globalenv())
+  if (K > 1) invisible(make_templates(K, m1))
+  sub_models <- update(fit)
+  sizes <- if (K > 1) table(factor(fit$pprob$class, levels = seq_len(K))) else
+    c(fit$ns)
+  map_dfr(seq_along(sub_models), function(j) {
+    pred <- predictY(sub_models[[j]], newdata = newdata_grid, var.time = "age_c",
+      draws = TRUE)
+    as_tibble(pred$pred) %>%
+      mutate(age = age_grid) %>%
+      pivot_longer(-age, names_to = "col", values_to = "value") %>%
+      mutate(
+        stat = case_when(
+          startsWith(col, "lower.") ~ "lower",
+          startsWith(col, "upper.") ~ "upper",
+          TRUE ~ "estimate"),
+        k = if (K > 1) as.integer(sub(".*class([0-9]+)$", "\\1", col)) else 1L,
+        outcome = outcome_specs$outcome[j]) %>%
+      select(-col) %>%
+      pivot_wider(names_from = stat, values_from = value)
+  }) %>%
+    left_join(shift, by = c("k", "outcome")) %>%
+    mutate(across(c(estimate, lower, upper), ~ .x + shift)) %>%
+    left_join(class_age_ranges(fit), by = c("k", "outcome")) %>%
+    filter(age >= age_lo, age <= age_hi) %>%
+    left_join(outcome_map, by = "outcome") %>%
     mutate(
-      stat = case_when(
-        startsWith(col, "lower.") ~ "lower",
-        startsWith(col, "upper.") ~ "upper",
-        TRUE ~ "estimate"),
-      k = as.integer(sub(".*class([0-9]+)$", "\\1", col)),
-      outcome = outcome_specs$outcome[j]) %>%
-    select(-col) %>%
-    pivot_wider(names_from = stat, values_from = value)
-}) %>%
-  left_join(outcome_map, by = "outcome") %>%
-  mutate(
-    latent_class = factor(k, levels = seq_len(K_final), labels = paste("Class", seq_len(K_final))),
-    Outcome = recode(Outcome,
-      "Amyloid PET (CL)" = "Amyloid PET", "Tau PET (SUVR)" = "Tau PET",
-      "Hipp. atrophy (Z-score)" = "Hippocampal atrophy", "Exec Function" = "Executive function"),
-    Outcome = factor(Outcome, levels = c("Amyloid PET", "Tau PET", "Hippocampal atrophy",
-      "Memory", "Executive function"))
-  )
+      latent_class = factor(k, levels = seq_len(K),
+        labels = sprintf("Class %d (n=%s)", seq_len(K),
+          format(as.integer(sizes), big.mark = ","))),
+      Outcome = recode(Outcome,
+        "Amyloid PET (CL)" = "Amyloid PET", "Tau PET (SUVR)" = "Tau PET",
+        "Hipp. atrophy (Z-score)" = "Hippocampal atrophy", "Exec Function" = "Executive function"),
+      Outcome = factor(Outcome, levels = c("Amyloid PET", "Tau PET", "Hippocampal atrophy",
+        "Memory", "Executive function")))
+}
+
+severity_summary_time <- class_trajectories(fit_final, K_final)
 ```
 
 ```{r}
 #| label: fig-severity-trajectory
-#| fig-cap: "Modeled population-level severity trajectories by latent class over age (95% confidence bands), covariates at reference values (best-fitting model)."
+#| fig-cap: "Modeled severity trajectories by latent class over age (95% confidence bands), averaged over each class's sex and education mix, at the first assessment (best-fitting model)."
 ggplot(severity_summary_time, aes(x = age, y = estimate, colour = latent_class, fill = latent_class)) +
   geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.2, colour = NA) +
   geom_line(linewidth = 0.9) +
@@ -823,6 +1084,57 @@ ggplot(severity_summary_time, aes(x = age, y = estimate, colour = latent_class, 
     subtitle = "Fitted mean trajectory by class; covariates fixed at reference values",
     x = "Age", y = "Predicted severity (Z-scale)"
   ) +
+  theme_bw() +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+## Three-class model on the severity quantile scale
+
+The three-class model's trajectories mapped back to the severity quantile
+scale, $Q = \Phi(Z)$ (@sec-data): the proportion of the
+(diagnosis-reweighted) population with less severe values. The line is
+$\Phi$ of the class mean $Z$ (the class median on the $Q$ scale); bands are
+95% confidence limits, transformed the same way. Covariates are at
+reference values. Each curve spans the 5th to 95th percentiles of the
+class's observed ages for that outcome.
+
+```{r}
+#| label: k3-quantile-prep
+traj_k3 <- class_trajectories(stage1_fits[["K3"]], 3) %>%
+  mutate(across(c(estimate, lower, upper), pnorm))
+age_window <- c(50, 95)
+```
+
+```{r}
+#| label: fig-k3-quantile-by-outcome
+#| fig-cap: "Three-class model: severity quantile by age, one panel per outcome (median and 95% confidence band by class)."
+#| fig-width: 10
+#| fig-height: 3.6
+ggplot(traj_k3, aes(x = age, y = estimate, colour = latent_class, fill = latent_class)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.2, colour = NA) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ Outcome, nrow = 1) +
+  coord_cartesian(xlim = age_window, ylim = c(0, 1)) +
+  scale_colour_brewer(palette = "Set1", name = NULL) +
+  scale_fill_brewer(palette = "Set1", name = NULL) +
+  labs(x = "Age", y = "Severity quantile") +
+  theme_bw() +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+```{r}
+#| label: fig-k3-quantile-by-class
+#| fig-cap: "Three-class model: severity quantile by age, one panel per class (median and 95% confidence band by outcome)."
+#| fig-width: 10
+#| fig-height: 3.8
+ggplot(traj_k3, aes(x = age, y = estimate, colour = Outcome, fill = Outcome)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.15, colour = NA) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ latent_class, nrow = 1) +
+  coord_cartesian(xlim = age_window, ylim = c(0, 1)) +
+  scale_colour_manual(values = jama_colors, name = NULL) +
+  scale_fill_manual(values = jama_colors, name = NULL) +
+  labs(x = "Age", y = "Severity quantile") +
   theme_bw() +
   theme(legend.position = "bottom", panel.grid.minor = element_blank())
 ```
@@ -860,8 +1172,8 @@ ggplot(spaghetti_data, aes(x = age, y = Q, group = interaction(id, Outcome), col
 
 ## Model fit checks
 
-Each sub-model in `sub_models` carries fitted values at the observed data
-(`sub_models[[j]]$pred`), which can be compared with the observed $Z$
+Each per-outcome sub-model returned by `update(fit_final)` carries fitted
+values at the observed data (`$pred`), which can be compared with the observed $Z$
 values, binned by age, per outcome and class, to check for systematic
 under- or over-prediction.
 
@@ -936,7 +1248,7 @@ any future MCMC-based model on this data.
   tau PET have a single scan, so class differences in the PET trajectories
   rest largely on between-person differences in level by age rather than
   within-person change. The PET sub-models are kept simple (random
-  intercept, 2-df spline) for this reason.
+  intercept) for this reason.
 - **Outcomes are linked only through the class.** Given the latent class,
   the outcome processes are independent: there is no correlation between a
   participant's random effects on different outcomes. A participant who
@@ -948,6 +1260,9 @@ any future MCMC-based model on this data.
   look.
 - **Fixed sub-model structure.** Spline df and random-effects structures
   are set per outcome in advance (`outcome_specs`) rather than compared.
+- **Trajectories are not constrained to be monotone.** `lcmm` cannot
+  constrain fixed effects, so a 2-df spline can still bend once; check the
+  fitted trajectories for implausible non-monotone shapes.
 - **BIC is not comparable with the WAIC/LOOIC values** of the abandoned
   Stan grid.
 
@@ -961,7 +1276,7 @@ converge at $K = 3$ (@sec-limitations). A converged `mpjlcmm` fit can make
 that model easier to identify:
 
 - **Initial values and priors for class trajectories:** the class-specific
-  spline coefficients (`sub_models`) give starting values and informative
+  spline coefficients (`update(fit_final)`) give starting values and informative
   priors for each class's trajectory shape per outcome.
 - **Variance components:** the random-effect and residual variances per
   outcome suggest prior scales, and show how much between-person variation

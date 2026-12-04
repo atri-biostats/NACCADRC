@@ -1,0 +1,386 @@
+---
+title: "Design Comparison: Class Membership and Trajectory Shape"
+subtitle: "Joint latent-class mixed models (lcmm::mpjlcmm) for amyloid, tau, hippocampal atrophy, memory, and executive function in NACC"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Code"
+    fig-width: 10
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+<!--
+Compares the fits made by designs/fit-design.R (queue: designs/run-designs.sh)
+with the current analysis (ns2-cur-apoe, fits/mpjlcmm_K<K>.RDS). Data and
+model setup come from lcmm-clariti-model-comparison.qmd and
+designs/design-helpers.R. No models are fit here.
+-->
+
+```{r}
+#| label: setup
+#| code-summary: "Setup: shared code from lcmm-clariti-model-comparison.qmd"
+main_r <- tempfile(fileext = ".R")
+invisible(knitr::purl("lcmm-clariti-model-comparison.qmd", output = main_r, quiet = TRUE))
+main_code <- readLines(main_r)
+traj_start <- grep("label: severity-trajectory-prep", main_code)
+traj_end <- grep("^severity_summary_time <-", main_code) - 1
+eval(parse(text = c(main_code[seq_len(grep("stage1-fit", main_code)[1] - 1)],
+  main_code[traj_start:traj_end])))
+source(file.path("designs", "design-helpers.R"))
+source(file.path("designs", "ppc-design.R"))
+wide_qz <- add_membership_columns(wide_qz) %>% add_uds_column(ddl_qz)   # uds3: used by -uds designs only
+
+outcome_levels <- c("Hippocampal atrophy", "Amyloid PET", "Tau PET", "Memory", "Executive function")
+shape_lab <- c(lin = "Linear", ns2 = "Spline, 2 df", ns3 = "Spline, 3 df")
+re_lab <- c(cur = "Intercept + slope*", int = "Intercept only")
+memb_lab <- c(apoe = "APOE", agelin = "APOE + age", age = "APOE + spline(age)",
+  ageint = "APOE + spline(age) + APOE x age")
+
+# Every design with a final fit at K = 3 or 4, plus the current analysis.
+# Unconverged seeded runs are included (marked) when listed in show_unconverged.
+show_unconverged <- c("ns2-cur-age_K4")
+found <- list.files(design_dir, pattern = "^[a-z0-9]+-[a-z]+-[a-z]+_K\\d+\\.RDS$")
+catalog <- tibble(design = sub("_K\\d+\\.RDS$", "", found),
+  K = as.integer(sub(".*_K(\\d+)\\.RDS$", "\\1", found))) %>%
+  bind_rows(tibble(design = baseline_design, K = c(3L, 4L)),
+    tibble(design = sub("_K\\d+$", "", show_unconverged),
+      K = as.integer(sub(".*_K", "", show_unconverged)))) %>%
+  filter(K %in% 3:4) %>% distinct() %>%
+  mutate(path = map2_chr(design, K, design_fit_path),
+    converged = file.exists(path),
+    path = if_else(converged, path,
+      sub("\\.RDS$", "_seeded_unconverged.RDS", path)),
+    flag = if_else(converged, "", " †")) %>%
+  filter(file.exists(path)) %>%
+  mutate(d = map(design, parse_design), fit = map(path, readRDS),
+    shape = map_chr(d, "shape"), re = map_chr(d, "re"), memb = map_chr(d, "memb")) %>%
+  arrange(K, factor(shape, names(shape_lab)), factor(re, names(re_lab)), factor(memb, names(memb_lab)))
+```
+
+# Designs
+
+Each design changes one part of the current model (spline trajectories with
+2 df, random intercept and age slope for hippocampal atrophy, memory and
+executive function, class membership on APOE group):
+
+- **Class membership**: APOE group plus age at entry (the participant's
+  first assessment in these data), as a linear term or a natural spline
+  with 3 df (knots at the 35th and 65th percentiles of entry age, boundary
+  knots at the 5th and 95th), optionally with an APOE group × entry age
+  (linear) interaction. Entry age is in decades from 70 for the
+  interaction. The interaction model (with the current random effects)
+  stopped at 200 iterations without meeting the parameter-stability
+  criterion, with a log-likelihood of −71,307.8, 8.4 above the spline-only
+  model for 6 more parameters (BIC about 38 worse). It is not shown, and
+  later stages use APOE + spline(age).
+- **Random effects**: as now (\*intercept + age slope for hippocampal
+  atrophy, memory and executive function; intercept only for amyloid and
+  tau PET), or a random intercept only for every outcome. Without random
+  slopes, differences in rates of change between participants must be
+  explained by class membership, so the classes are defined by their level
+  and shape together rather than shape alone.
+- **Trajectory shape**: linear in age, the current 2-df spline, or a 3-df
+  spline (knots at the 5/35/65/95th age percentiles). The 3-df spline with
+  the current random effects stopped at 200 iterations without meeting
+  the convergence criteria, with a log-likelihood of −71,247.1, 69.1 above
+  the 2-df spline for 15 more parameters (BIC 143,420.3 vs 143,422.3), and
+  98.6% of participants in the same class. It is not shown.
+
+At K = 4, APOE + spline(age) with the current random effects (marked †)
+stopped at the iteration limit twice (400 iterations). Over the second 200,
+the log-likelihood rose by 2.0 and class sizes changed by at most 3, while
+the upper age-at-entry spline terms kept growing: the probability of
+early-onset AD (the reference class) is driven to zero for participants
+entering after about 75, a boundary with no finite maximum. Its
+log-likelihood and classes are usable for comparison; standard errors for
+its membership parameters are not.
+
+Each new design is fit from the estimates of a related fit with the same
+number of classes (`designs/fit-design.R`), so class $k$ keeps its meaning
+and the fits are directly comparable. Seeded runs can stay in the seed's
+local optimum; designs carried forward get confirmatory random searches.
+
+# Fit statistics
+
+```{r}
+#| label: tbl-fit
+#| tbl-cap: "Fit statistics. ΔBIC is relative to the current design at the same K (negative = better). Agreement: share of participants assigned to the same class as in the current design (after matching class labels). Class sizes are by modal assignment. †: stopped at the iteration limit without meeting lcmm's convergence criteria (see Designs)."
+perms <- function(v) if (length(v) <= 1) list(v) else
+  do.call(c, lapply(seq_along(v), function(i) lapply(perms(v[-i]), function(p) c(v[i], p))))
+# relabel a fit's classes to match the current design's (maximum agreement)
+match_classes <- function(fit, ref) {
+  K <- ncol(fit$pprob) - 2
+  a <- fit$pprob$class; b <- ref$pprob$class[match(fit$pprob$id, ref$pprob$id)]
+  best <- perms(seq_len(K))[[which.max(map_dbl(perms(seq_len(K)), ~ mean(.x[a] == b)))]]
+  list(map = best, agreement = mean(best[a] == b))
+}
+entropy <- function(fit) {
+  p <- as.matrix(fit$pprob[, grep("^probYT", names(fit$pprob))])
+  1 + sum(p * log(pmax(p, 1e-300))) / (nrow(p) * log(ncol(p)))
+}
+ref_fit <- function(K) catalog$fit[[which(catalog$design == baseline_design & catalog$K == K)]]
+catalog <- catalog %>% mutate(
+  m = map2(fit, K, ~ match_classes(.x, ref_fit(.y))),
+  npm = map_int(fit, ~ length(.x$best)),
+  loglik = map_dbl(fit, "loglik"),
+  BIC = -2 * loglik + npm * log(map_dbl(fit, "ns")))
+catalog %>%
+  group_by(K) %>% mutate(dBIC = BIC - BIC[design == baseline_design]) %>% ungroup() %>%
+  mutate(
+    Shape = shape_lab[shape], `Random effects` = re_lab[re], Membership = paste0(memb_lab[memb], flag),
+    Entropy = map_dbl(fit, entropy),
+    Agreement = map_dbl(m, "agreement") * 100,
+    `Class sizes (%)` = map2_chr(fit, m, function(f, mm) {
+      n <- table(factor(mm$map[f$pprob$class], levels = seq_along(mm$map)))
+      paste(round(100 * n / sum(n)), collapse = " / ")
+    })) %>%
+  select(K, Shape, `Random effects`, Membership, Parameters = npm, `Log-likelihood` = loglik,
+    BIC, `ΔBIC` = dBIC, Entropy, `Agreement (%)` = Agreement, `Class sizes (%)`) %>%
+  kable(digits = c(0, 0, 0, 0, 0, 1, 1, 1, 3, 1, 0), format.args = list(big.mark = ","))
+```
+
+```{r}
+#| label: class-labels
+# Class labels from the current design, by the rules of the K = 3 and K = 4
+# summaries; other designs' classes are matched to these.
+first_age <- ddl %>% distinct(id, age0, Dx)
+class_info <- function(f) f$pprob %>% select(id, class) %>% left_join(first_age, by = "id") %>%
+  group_by(class) %>%
+  summarise(n = n(), median_age0 = median(age0), dementia = mean(Dx == "Dementia"), .groups = "drop")
+labels_K <- list()
+ci <- class_info(ref_fit(3))
+healthy <- ci$class[which.max(ci$n)]
+others <- ci %>% filter(class != healthy) %>% arrange(median_age0)
+labels_K[["3"]] <- setNames(c("Healthy aging", "Early-onset AD", "Late-onset AD"),
+  c(healthy, others$class))[as.character(1:3)]
+ci <- class_info(ref_fit(4))
+healthy <- ci$class[which.max(ci$n)]
+early <- ci$class[which.min(ci$median_age0)]
+rest <- ci %>% filter(!class %in% c(healthy, early)) %>% arrange(dementia)
+labels_K[["4"]] <- setNames(c("Amyloid-negative aging", "Healthy, amyloid rising", "Early-onset AD", "Late-onset AD"),
+  c(healthy, rest$class[1], early, rest$class[2]))[as.character(1:4)]
+label_order <- list(`3` = c("Healthy aging", "Late-onset AD", "Early-onset AD"),
+  `4` = c("Amyloid-negative aging", "Healthy, amyloid rising", "Late-onset AD", "Early-onset AD"))
+class_colors <- c(`Healthy aging` = "#374E55", `Amyloid-negative aging` = "#374E55",
+  `Healthy, amyloid rising` = "#00A1D5", `Early-onset AD` = "#B24745", `Late-onset AD` = "#DF8F44")
+design_name <- function(shape, re, memb) sprintf("%s | %s | %s", shape_lab[shape],
+  sub("\\*", "", re_lab[re]), memb_lab[memb])
+```
+
+# Class membership by age at entry and APOE
+
+```{r}
+#| label: membership-curves
+age0_grid <- seq(quantile(age0_subj, 0.02), quantile(age0_subj, 0.98), length.out = 60)
+apoe_levels <- levels(wide_qz$APOE_group)
+grid0 <- crossing(APOE_group = factor(apoe_levels, levels = apoe_levels), age0 = age0_grid) %>%
+  mutate(id = row_number(), age = age0) %>%
+  add_membership_columns()
+memb_curves <- catalog %>% pmap_dfr(function(design, K, d, fit, m, shape, re, memb, flag, ...) {
+  p <- class_probs(fit, d, K, grid0)
+  as_tibble(p, .name_repair = ~ paste0("p", seq_len(K))) %>%
+    bind_cols(grid0 %>% select(APOE_group, age0)) %>%
+    pivot_longer(starts_with("p"), names_to = "k", values_to = "prob") %>%
+    mutate(k = m$map[as.integer(sub("p", "", k))],
+      Class = labels_K[[as.character(K)]][k], K = K, Design = paste0(design_name(shape, re, memb), flag),
+      shape = shape, re = re, memb = memb)
+})
+# Observed reference: mean posterior class probability of the current design
+# by APOE group and 5-year bin of entry age (bins with 20+ participants)
+memb_observed <- map_dfr(3:4, function(K) {
+  f <- ref_fit(K)
+  probs <- f$pprob %>% select(id, starts_with("probYT")) %>%
+    pivot_longer(-id, names_to = "k", values_to = "prob") %>% mutate(k = as.integer(sub("probYT", "", k)))
+  wide_qz %>% distinct(id, APOE_group, age0) %>% inner_join(probs, by = "id") %>%
+    mutate(bin = pmin(pmax(floor(age0 / 5) * 5, 50), 85) + 2.5) %>%
+    group_by(APOE_group, bin, k) %>% summarise(n = n(), prob = mean(prob), .groups = "drop") %>%
+    filter(n >= 20) %>%
+    mutate(Class = labels_K[[as.character(K)]][k], K = K)
+})
+plot_membership <- function(KK) {
+  ggplot(memb_curves %>% filter(K == KK, memb != "apoe" | design_is_base(shape, re, memb)) %>%
+      mutate(Class = factor(Class, label_order[[as.character(KK)]])),
+    aes(age0, prob, colour = Design)) +
+    geom_point(data = memb_observed %>% filter(K == KK) %>%
+        mutate(Class = factor(Class, label_order[[as.character(KK)]])),
+      aes(bin, prob), inherit.aes = FALSE, colour = "grey45", size = 1.3) +
+    geom_line(linewidth = 0.7) +
+    facet_grid(Class ~ APOE_group, scales = "free_y") +
+    labs(x = "Age at entry", y = "Class probability", colour = NULL) +
+    theme_bw() + theme(legend.position = "bottom", legend.direction = "vertical",
+      panel.grid.minor = element_blank())
+}
+design_is_base <- function(shape, re, memb) paste(shape, re, memb, sep = "-") == baseline_design
+```
+
+```{r}
+#| label: fig-membership-k3
+#| fig-cap: "K = 3: class probability by age at entry for each APOE group, from the class-membership model of each design (lines; the current design's APOE-only model is flat in age). Points: the current design's mean posterior class probability by APOE group and 5-year bin of entry age (bins with 20+ participants), for reference; posterior probabilities also use each participant's outcome data, so they are not prior probabilities."
+#| fig-height: 8
+plot_membership(3)
+```
+
+```{r}
+#| label: fig-membership-k4
+#| fig-cap: "K = 4: as above."
+#| fig-height: 10
+if (any(catalog$K == 4)) plot_membership(4)
+```
+
+# Trajectories
+
+```{r}
+#| label: trajectories
+# Class mean curves for each design at the class's mean sex and education
+# (modal members), first assessment (retest = 0), limited to the 5th-95th
+# percentiles of the class's observed ages for each outcome
+age_grid <- seq(40, 100, by = 1)
+traj <- catalog %>% pmap_dfr(function(design, K, d, fit, m, shape, re, memb, flag, ...) {
+  cm <- class_covariate_means(fit, K) %>% arrange(k)
+  rng <- class_age_ranges(fit)
+  class_curves(fit, d, K, age_grid, cm$p_female, cm$educ) %>%
+    inner_join(rng, by = c("k", "outcome")) %>% filter(age >= age_lo, age <= age_hi) %>%
+    mutate(k = m$map[k], Class = labels_K[[as.character(K)]][k], K = K,
+      Design = paste0(design_name(shape, re, memb), flag), shape = shape, re = re, memb = memb)
+}) %>%
+  mutate(Outcome = factor(outcome_levels[outcome], outcome_levels), Q = pnorm(Z))
+plot_traj <- function(KK) {
+  traj %>% filter(K == KK) %>%
+    mutate(Class = factor(Class, label_order[[as.character(KK)]])) %>%
+    ggplot(aes(age, Q, colour = Class, group = Class)) +
+    geom_line(linewidth = 0.8) +
+    facet_grid(Outcome ~ Design, labeller = labeller(Design = label_wrap_gen(18), Outcome = label_wrap_gen(12))) +
+    scale_colour_manual(values = class_colors) +
+    coord_cartesian(ylim = c(0, 1)) +
+    labs(x = "Age", y = "Severity quantile", colour = NULL) +
+    theme_bw() + theme(legend.position = "bottom", panel.grid.minor = element_blank(),
+      strip.text.x = element_text(size = 7))
+}
+n_designs <- function(KK) sum(catalog$K == KK)
+```
+
+```{r}
+#| label: fig-traj-k3
+#| fig-cap: "K = 3 class mean trajectories by design (columns), on the severity quantile scale, population-averaged within each class (class mean sex and education, first assessment)."
+#| fig-height: 10
+#| fig-width: !expr max(6, 2.2 * n_designs(3))
+plot_traj(3)
+```
+
+```{r}
+#| label: fig-traj-k4
+#| fig-cap: "K = 4 class mean trajectories by design."
+#| fig-height: 10
+#| fig-width: !expr max(6, 2.2 * n_designs(4))
+if (n_designs(4) > 0) plot_traj(4)
+```
+
+# Predictive checks {#sec-ppc}
+
+For each design, 200 data sets are simulated at the fitted estimates
+(`designs/ppc-design.R`) for the same participants, ages, covariates and
+visit pattern: a class for each participant from their membership
+probabilities (APOE group and, where modeled, age at entry), random effects,
+and residual noise. Parameter uncertainty is not propagated. An observed
+statistic is flagged when it falls outside the central 95% of its
+replicated values. The statistics are:
+
+- **By visit age**: 10th, 50th and 90th percentiles of Z and mean severity
+  quantile Q, in 5-year bins of age at the visit.
+- **By entry age**: for each participant's first observation of the
+  outcome, the median and 90th percentile of Z and mean Q, and the median
+  within-person slope, in bins of age at entry. These test the membership
+  model directly.
+- **Change**: percentiles of within-person OLS slopes of Z on age
+  (participants with 2+ observations spanning 1+ year) and the share
+  declining faster than 0.1 Z/year.
+- **Level**: percentiles of participant mean Z.
+
+Bins with fewer than 30 participants or observations are omitted.
+
+```{r}
+#| label: ppc-run
+ppc_all <- catalog %>% select(design, K, path, shape, re, memb, flag) %>%
+  mutate(ppc = pmap(list(design, K, path), function(design, K, path) design_ppc_cached(design, K, path)),
+    Design = paste0(design_name(shape, re, memb), flag))
+# observed vs 95% predictive interval for every statistic of one part
+ppc_compare <- function(res, part, stats, min_n = 30) {
+  obs <- res[[part]]$observed; rep <- res[[part]]$replicated
+  if ("n" %in% names(obs)) obs <- obs %>% filter(n >= min_n)
+  keys <- intersect(c("Outcome", "bin"), names(obs))
+  inner_join(obs %>% select(all_of(keys), all_of(stats)) %>% pivot_longer(all_of(stats), names_to = "stat", values_to = "obs"),
+    rep %>% select(all_of(keys), draw, all_of(stats)) %>% pivot_longer(all_of(stats), names_to = "stat") %>%
+      group_by(across(all_of(c(keys, "stat")))) %>%
+      summarise(lo = quantile(value, 0.025), hi = quantile(value, 0.975), mid = mean(value),
+        sd = sd(value), .groups = "drop"),
+    by = c(keys, "stat")) %>%
+    mutate(outside = obs < lo | obs > hi, z = (obs - mid) / sd)
+}
+ppc_parts <- list(
+  `By visit age` = list(part = "by_age", stats = c("q10", "q50", "q90", "meanQ")),
+  `By entry age` = list(part = "by_age0", stats = c("q50", "q90", "meanQ", "slope50")),
+  Change = list(part = "slopes", stats = c("q10", "q25", "q50", "q75", "q90", "fast")),
+  Level = list(part = "level", stats = c("q10", "q50", "q90")))
+ppc_cmp <- ppc_all %>% select(design, K, Design, ppc) %>%
+  mutate(cmp = map(ppc, function(res) imap_dfr(ppc_parts, ~ ppc_compare(res, .x$part, .x$stats) %>%
+    mutate(Check = .y)))) %>%
+  select(-ppc) %>% unnest(cmp)
+```
+
+```{r}
+#| label: tbl-ppc
+#| tbl-cap: "Predictive checks: number of observed statistics outside the 95% predictive interval / number of statistics, and in brackets the root mean square standardized discrepancy (observed minus replicated mean, over the replicated SD; about 1 for a well-calibrated model)."
+ppc_cmp %>%
+  group_by(K, Design, Check) %>%
+  summarise(cell = sprintf("%d/%d [%.1f]", sum(outside), n(), sqrt(mean(z^2))), .groups = "drop") %>%
+  pivot_wider(names_from = Check, values_from = cell) %>%
+  select(K, Design, all_of(names(ppc_parts))) %>%
+  kable()
+```
+
+```{r}
+#| label: fig-ppc-age0
+#| fig-cap: "Predictive checks by age at entry, K = 3: each participant's first observation of each outcome (mean severity quantile Q and 90th percentile of Z) and the median within-person slope (Z/year). Points: observed; bars: 95% predictive intervals for the current design and the design with age at entry in the membership model."
+#| fig-height: 9
+#| fig-width: 10
+age0_designs <- c(baseline_design, "ns2-cur-age")
+age0_stats <- c(meanQ = "Mean Q, first observation", q90 = "90th pct of Z, first observation",
+  slope50 = "Median slope (Z/year)")
+d_age0 <- ppc_cmp %>% filter(K == 3, design %in% age0_designs, Check == "By entry age", stat %in% names(age0_stats)) %>%
+  mutate(stat = factor(age0_stats[stat], levels = age0_stats), Outcome = factor(Outcome, levels = outcome_levels),
+    bin = factor(as.character(bin), levels = levels(cut(0, age0_breaks))),
+    x = as.integer(bin) + if_else(design == baseline_design, -0.15, 0.15))
+ggplot(d_age0, aes(x)) +
+  geom_errorbar(aes(ymin = lo, ymax = hi, colour = Design), width = 0.25) +
+  geom_point(data = d_age0 %>% distinct(Outcome, stat, bin, obs), aes(as.integer(bin), obs), size = 1.6) +
+  facet_grid(stat ~ Outcome, scales = "free_y", labeller = labeller(stat = label_wrap_gen(18))) +
+  scale_x_continuous(breaks = seq_along(levels(d_age0$bin)),
+    labels = c("<60", "60-65", "65-70", "70-75", "75-80", "80-85", "85+")) +
+  labs(x = "Age at entry", y = NULL, colour = NULL) +
+  theme_bw() + theme(legend.position = "bottom", legend.direction = "vertical",
+    axis.text.x = element_text(angle = 45, hjust = 1), panel.grid.minor = element_blank())
+```
+
+```{r}
+#| label: fig-ppc-z
+#| fig-cap: "Standardized discrepancies (observed minus replicated mean, over the replicated SD) for every statistic, by check and design. Values beyond ±2 (dashed) are misfit."
+#| fig-height: !expr 1.2 + 0.35 * nrow(catalog)
+#| fig-width: 11
+ppc_cmp %>%
+  mutate(Design = factor(paste0("K", K, ": ", Design), levels = rev(unique(paste0("K", K, ": ", Design)))),
+    Check = factor(Check, levels = names(ppc_parts)), z = pmax(pmin(z, 8), -8)) %>%
+  ggplot(aes(z, Design)) +
+  geom_vline(xintercept = c(-2, 2), linetype = 2, colour = "grey50") +
+  geom_jitter(aes(colour = Outcome), height = 0.15, width = 0, size = 0.9, alpha = 0.7) +
+  facet_wrap(~ Check, nrow = 1) +
+  labs(x = "Standardized discrepancy (truncated at ±8)", y = NULL, colour = NULL) +
+  theme_bw() + theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```

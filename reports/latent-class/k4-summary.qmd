@@ -1,0 +1,851 @@
+---
+title: "Four-Class Model: Summary of Results (Source-Specific ICV Adjustment)"
+subtitle: "Joint latent-class mixed model (lcmm::mpjlcmm) for amyloid, tau, hippocampal atrophy, memory, and executive function in NACC"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Code"
+    fig-width: 10
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+<!--
+Summary of the K = 4 fit cached in fits/mpjlcmm_K4.RDS (with the K = 1 to
+3 fits for comparison). Model setup (data, severity scale, model
+specification, prediction helpers) is taken from
+lcmm-clariti-model-comparison.qmd so the two documents cannot drift apart.
+No models are fit here.
+-->
+
+```{r}
+#| label: setup
+#| code-summary: "Setup: shared code from lcmm-clariti-model-comparison.qmd"
+# Data preparation, model specification, and trajectory helpers from the main
+# document: everything before its stage1-fit chunk, plus the trajectory
+# helper functions.
+main_r <- tempfile(fileext = ".R")
+invisible(knitr::purl("lcmm-clariti-model-comparison.qmd", output = main_r, quiet = TRUE))
+main_code <- readLines(main_r)
+setup_code <- main_code[seq_len(grep("stage1-fit", main_code)[1] - 1)]
+traj_start <- grep("label: severity-trajectory-prep", main_code)
+traj_end <- grep("^severity_summary_time <-", main_code) - 1
+eval(parse(text = c(setup_code, main_code[traj_start:traj_end])))
+
+data(uds_ftldlbd, package = "NACCADRC")
+knitr::opts_chunk$set(fig.dpi = 150)  # keep the self-contained HTML small
+
+fits <- map(c(K1 = 1, K2 = 2, K3 = 3, K4 = 4), ~ readRDS(file.path("fits", sprintf("mpjlcmm_K%d.RDS", .x))))
+fit <- fits$K4
+K <- 4
+```
+
+```{r}
+#| label: class-labels
+# Descriptive class labels, assigned by rule rather than by class number
+# (class numbering is arbitrary): the largest class is amyloid-negative
+# aging; the class with the youngest median age at first visit is
+# early-onset AD; of the other two, the one with more dementia at the first
+# visit is late-onset AD and the other is healthy with rising amyloid.
+first_age <- ddl %>% distinct(id, age0, Dx)
+class_summary <- function(f) f$pprob %>%
+  select(id, class) %>%
+  left_join(first_age, by = "id") %>%
+  group_by(class) %>%
+  summarise(n = n(), median_age0 = median(age0), dementia = mean(Dx == "Dementia"),
+    .groups = "drop")
+class_info <- class_summary(fit)
+healthy <- class_info$class[which.max(class_info$n)]
+early <- class_info$class[which.min(class_info$median_age0)]
+rest <- class_info %>% filter(!class %in% c(healthy, early)) %>% arrange(dementia)
+rising <- rest$class[1]; late <- rest$class[2]
+class_order <- c(healthy, rising, early, late)
+class_label <- setNames(
+  c("Amyloid-negative aging", "Healthy, amyloid rising", "Early-onset AD", "Late-onset AD"),
+  class_order)[as.character(seq_len(K))]
+class_n <- setNames(class_info$n, class_info$class)
+class_name <- function(k) sprintf("%s (n=%s)", class_label[as.character(k)],
+  format(class_n[as.character(k)], big.mark = ",", trim = TRUE))
+label_levels <- class_label[as.character(class_order)]
+class_levels <- class_name(class_order)
+class_colors <- setNames(c("#374E55", "#00A1D5", "#B24745", "#DF8F44"), class_levels)
+bic <- function(f) -2 * f$loglik + length(f$best) * log(f$ns)
+```
+
+# Key findings
+
+- **Four classes fit better than three:** BIC falls from
+  `r format(round(bic(fits$K3)), big.mark = ",")` ($K = 3$) to
+  `r format(round(bic(fits$K4)), big.mark = ",")` ($K = 4$), though by
+  less than from $K = 2$ to $K = 3$, and classification is less clean
+  (@tbl-fit-by-k).
+- **The $K = 3$ healthy-aging class splits in two; the AD classes carry
+  over.** The classes are `r paste(class_levels, collapse = "; ")`
+  (@sec-k3-k4).
+- **Amyloid-negative aging:** amyloid flat near the 25th-30th percentile;
+  hippocampal atrophy and executive function worsen after about 75, memory
+  least.
+- **Healthy, amyloid rising:** the best cognition of any class until the
+  mid-70s, with amyloid and tau rising steadily and a steep late decline in
+  atrophy and cognition, like preclinical AD in people with high reserve.
+- **Early- and late-onset AD** are essentially the $K = 3$ classes.
+- **Still no LATE-like class** (atrophy and memory decline with low
+  amyloid and tau); amyloid-negative aging is the nearest, but it is large
+  and mixed.
+- **Search reliability:** all three 11-start random searches found the
+  same solution, which also beats the earlier analysis's $K = 4$
+  estimates evaluated on these data (@sec-search).
+
+# Model
+
+Each of the five outcomes is mapped to a common severity scale: a
+diagnosis-reweighted empirical CDF gives a severity quantile $Q$ (the
+proportion of the reweighted population with less severe values), and
+$Z = \Phi^{-1}(Q)$ is modeled. Higher is worse for every outcome.
+Hippocampal volume is first adjusted for intracranial volume (ICV), with
+the adjustment estimated separately for each MRI source (legacy mixed
+protocol, SCAN/CLARiTI) in cognitively normal participants.
+
+- **Shared latent classes:** one latent-class variable links five
+  outcome-specific linear mixed models (`lcmm::mpjlcmm()`).
+- **Class-specific age trajectory:** natural cubic spline in age with
+  2 df, knots at the 10th, 50th, and 90th percentiles of observed age
+  (`r paste(round(c(attr(age_basis$ns2, "Boundary.knots")[1], attr(age_basis$ns2, "knots"), attr(age_basis$ns2, "Boundary.knots")[2]) + age_center, 1), collapse = ", ")`
+  years); linear beyond the outer knots.
+- **Common covariates:** sex and education; for memory and executive
+  function, a practice-effect indicator (1 after the first assessment).
+- **Random effects:** intercept and age slope for hippocampal atrophy,
+  memory, and executive function; intercept only for amyloid and tau PET
+  (mostly single scans).
+- **Class membership:** multinomial logistic regression on APOE group
+  (@tbl-apoe-groups).
+
+### Model equations
+
+**Severity scale.** For outcome $j$ with raw value $Y$ (sign-flipped where
+needed so higher is worse), let $\hat F_j$ be the empirical CDF of $Y$
+over all observations, weighted by the inverse of each first diagnosis's
+share (normal cognition, MCI or impaired-not-MCI, dementia) of that
+outcome's observations. Then
+$$
+Q = \hat F_j(Y), \qquad Z = \Phi^{-1}(Q),
+$$
+and $Z$ is the modeled response.
+
+**Outcome sub-models.** Let $c_i \in \{1, \dots, K\}$ be the latent class
+of participant $i$, $t$ age in years, and $Z_{ij\ell}$ the
+$\ell$-th observation of outcome $j = 1, \dots, 5$ at age $t_{ij\ell}$.
+Conditional on $c_i = k$,
+$$
+Z_{ij\ell} = \beta_{0jk} + \beta_{1jk} B_1(t_{ij\ell}) + \beta_{2jk} B_2(t_{ij\ell})
+  + \gamma_{1j}\,\mathrm{Female}_i + \gamma_{2j}\,\mathrm{Educ}_i
+  + \delta_j R_{ij\ell}
+  + \mathbf{w}_{ij\ell}^\top \mathbf{u}_{ij} + \varepsilon_{ij\ell},
+$$
+where:
+
+- $B_1, B_2$ are the natural cubic spline basis functions in age, with
+  boundary knots at the 10th and 90th and an interior knot at the 50th
+  percentile of observed age. They are 0 at the lower boundary knot, so
+  $\beta_{0jk}$ is class $k$'s mean at that age, and linear beyond the
+  boundary knots.
+- $\beta_{0jk}, \beta_{1jk}, \beta_{2jk}$ are class-specific;
+  $\gamma_{1j}, \gamma_{2j}, \delta_j$ are shared by all classes.
+- $R_{ij\ell} = 1$ if participant $i$ had an earlier assessment of outcome
+  $j$, else 0; included for memory and executive function only
+  ($\delta_j = 0$ otherwise).
+- $\mathbf{u}_{ij} \sim N(\mathbf{0}, \boldsymbol\Sigma_j)$ are random
+  effects with $\mathbf{w}_{ij\ell} = (1,\; t_{ij\ell} - \bar t)^\top$ and an
+  unstructured $2 \times 2$ $\boldsymbol\Sigma_j$ for hippocampal atrophy,
+  memory, and executive function ($\bar t$ is the mean observed age), and
+  $\mathbf{w}_{ij\ell} = 1$ (random intercept only) for amyloid and tau PET.
+  $\boldsymbol\Sigma_j$ is common to all classes.
+- $\varepsilon_{ij\ell} \sim N(0, \sigma_j^2)$, independent of
+  $\mathbf{u}_{ij}$.
+
+**Class membership.** A multinomial logistic model on APOE group, with
+the last class $K$ as reference:
+$$
+\pi_{ik} = P(c_i = k \mid \mathbf{x}_i)
+  = \frac{\exp(\alpha_{0k} + \boldsymbol\alpha_k^\top \mathbf{x}_i)}
+         {\sum_{m=1}^{K} \exp(\alpha_{0m} + \boldsymbol\alpha_m^\top \mathbf{x}_i)},
+  \qquad \alpha_{0K} = 0,\ \boldsymbol\alpha_K = \mathbf{0},
+$$
+where $\mathbf{x}_i$ holds indicators for e2 carrier, e4 heterozygote, and
+e4e4 (e3e3 reference).
+
+**Likelihood.** Given class, the five outcomes are independent: they are
+linked only through $c_i$, with separate random effects per outcome.
+Participant $i$'s likelihood is
+$$
+L_i = \sum_{k=1}^{K} \pi_{ik} \prod_{j=1}^{5} f_{jk}(\mathbf{Z}_{ij}),
+$$
+where $f_{jk}$ is the multivariate normal density of participant $i$'s
+observations of outcome $j$ under class $k$ (mean from the fixed effects,
+covariance $\mathbf{W}_{ij} \boldsymbol\Sigma_j \mathbf{W}_{ij}^\top +
+\sigma_j^2 \mathbf{I}$), and the product is over the outcomes the
+participant has. Parameters are estimated by maximum likelihood
+(Marquardt algorithm, `lcmm::mpjlcmm()`). Each participant is assigned to
+the class with the highest posterior probability
+$$
+P(c_i = k \mid \mathbf{Z}_i) = \frac{\pi_{ik} \prod_j f_{jk}(\mathbf{Z}_{ij})}{L_i}.
+$$
+
+### APOE grouping
+
+The six APOE genotypes are collapsed into four groups for the
+class-membership model:
+
+- **e3e3:** the reference group (the most common genotype).
+- **e2 carrier:** e2e2 and e2e3, carriers of e2 without e4.
+- **e4 heterozygote:** e3e4 and e2e4. The e2e4 genotype is grouped with
+  e4 carriers because e4's risk effect is much larger than e2's protective
+  effect, and e2e4 is too rare to estimate on its own.
+- **e4e4:** e4 homozygotes, kept separate because their risk is far above
+  that of heterozygotes.
+
+Individual genotypes were not used because e2e2 is too rare: when a class
+had almost no e2e2 members, its e2e2 coefficient had no finite maximum
+likelihood estimate, which kept the model from converging.
+
+```{r}
+#| label: tbl-apoe-groups
+#| tbl-cap: "APOE genotypes and the groups used in the class-membership model (participants in the analysis)."
+ddl %>%
+  distinct(id, APOE, APOE_group) %>%
+  count(`APOE group` = APOE_group, Genotype = APOE) %>%
+  mutate(Genotype = recode(as.character(Genotype), e3e2 = "e2e3", e3e4 = "e3e4",
+    e4e2 = "e2e4"),
+    `%` = 100 * n / sum(n)) %>%
+  arrange(`APOE group`) %>%
+  kable(digits = 1, format.args = list(big.mark = ","))
+```
+
+```{r}
+#| label: tbl-sample
+#| tbl-cap: "Observations per outcome."
+ddl_qz %>%
+  filter(!is.na(Z)) %>%
+  group_by(Outcome) %>%
+  summarise(Participants = n_distinct(id), Observations = n(),
+    `Age range` = sprintf("%.0f-%.0f", min(age), max(age)), .groups = "drop") %>%
+  kable(format.args = list(big.mark = ","))
+```
+
+# Model selection
+
+```{r}
+#| label: tbl-fit-by-k
+#| tbl-cap: "Fit and classification quality by number of classes. Entropy and mean posterior probability near 1 indicate well-separated classes."
+imap_dfr(fits, function(f, nm) {
+  k <- as.integer(sub("K", "", nm))
+  npm <- length(f$best)
+  probs <- as.matrix(f$pprob[, grep("^probYT", names(f$pprob))])
+  tibble(
+    K = k, Parameters = npm, `Log-likelihood` = f$loglik,
+    BIC = -2 * f$loglik + npm * log(f$ns),
+    Entropy = if (k > 1) 1 - mean(rowSums(-probs * log(probs + 1e-12)) / log(k)) else NA,
+    `Mean posterior prob.` = if (k > 1) mean(apply(probs, 1, max)) else NA,
+    `Smallest class (%)` = if (k > 1) 100 * min(prop.table(table(f$pprob$class))) else NA)
+}) %>%
+  kable(digits = c(0, 0, 1, 1, 3, 3, 1), format.args = list(big.mark = ","))
+```
+
+## Agreement between independent searches {#sec-search}
+
+$K = 2$ and $3$ were fit with two independent searches of 11 random
+starts, and $K = 4$ with three. For $K = 2$ both searches found the same
+solution. For $K = 3$ both searches also agreed, but on a clearly worse
+local optimum; a run started from the earlier analysis's $K = 3$
+estimates (pooled ICV adjustment) converged 256 log-likelihood points
+higher, and that is the reported $K = 3$ model. For $K = 4$ all three
+searches found the same solution (log-likelihoods within 0.01), with a
+log-likelihood of `r round(fit$loglik, 1)`, higher than the earlier
+analysis's $K = 4$ estimates evaluated on these data without
+optimization (-71,056.3), so no seeded run was needed.
+
+```{r}
+#| label: tbl-search-agreement
+#| tbl-cap: "Runs for each K: log-likelihood relative to the reported model, sorted class proportions (class labels are arbitrary), and the share of participants in the same class as in the reported model after the best relabeling."
+same_class_pct <- function(a, b) {
+  tab <- table(a, b)
+  perms <- function(v) if (length(v) <= 1) list(v) else
+    do.call(c, lapply(seq_along(v), function(i) lapply(perms(v[-i]), function(p) c(v[i], p))))
+  100 * max(map_dbl(perms(seq_len(ncol(tab))), ~ sum(tab[cbind(seq_len(nrow(tab)), .x)]))) / length(a)
+}
+map_dfr(2:4, function(k) {
+  reported <- fits[[paste0("K", k)]]
+  runs <- c(`Random search 1` = sprintf("mpjlcmm_K%d_run1.RDS", k),
+    `Random search 2` = sprintf("mpjlcmm_K%d_run2.RDS", k),
+    `Random search 3` = sprintf("mpjlcmm_K%d_run3.RDS", k),
+    `Seeded from earlier analysis` = sprintf("mpjlcmm_K%d_seeded.RDS", k))
+  runs <- runs[file.exists(file.path("fits", runs))]
+  imap_dfr(runs, function(f, nm) {
+    x <- readRDS(file.path("fits", f))
+    tibble(K = k, Run = nm, `Log-likelihood` = x$loglik,
+      `Difference from reported` = x$loglik - reported$loglik,
+      `Class proportions` = paste(sprintf("%.3f", sort(prop.table(table(x$pprob$class)), decreasing = TRUE)), collapse = " / "),
+      `Same class as reported (%)` = same_class_pct(x$pprob$class, reported$pprob$class))
+  })
+}) %>%
+  kable(digits = 2)
+```
+
+# The four classes
+
+```{r}
+#| label: tbl-class-quality
+#| tbl-cap: "Class sizes and mean posterior probability of membership in the assigned class."
+probs <- as.matrix(fit$pprob[, grep("^probYT", names(fit$pprob))])
+tibble(class = fit$pprob$class, p = probs[cbind(seq_len(nrow(probs)), fit$pprob$class)]) %>%
+  group_by(class) %>%
+  summarise(n = n(), `%` = 100 * n / nrow(probs), `Mean posterior prob.` = mean(p),
+    `Posterior prob. < 0.7 (%)` = 100 * mean(p < 0.7), .groups = "drop") %>%
+  mutate(Class = factor(class_label[as.character(class)], levels = label_levels)) %>%
+  arrange(Class) %>%
+  select(Class, everything(), -class) %>%
+  kable(digits = c(0, 0, 1, 3, 1), format.args = list(big.mark = ","))
+```
+
+## Trajectories
+
+Class mean trajectories mapped back to the severity quantile scale,
+$Q = \Phi(Z)$, with 95% confidence bands from Monte Carlo draws of the
+estimates. Each curve is averaged over its class's own sex and education
+mix (the model is linear in these on the $Z$ scale, so this is the curve at
+the class's mean covariate values), at the first assessment (no practice
+gain): it describes a typical member of the class. Each curve spans the 5th to 95th
+percentiles of that class's observed ages for that outcome (participants
+assigned to their most likely class), so no curve is extrapolated beyond
+its class's data for that outcome. The strips below zero show where the
+observations are: one strip per class (or per outcome), shaded by the
+number of observations in each half-year of age, relative to the
+strip's busiest half-year.
+
+```{r}
+#| label: trajectories
+set.seed(20261009)
+traj <- class_trajectories(fit, K) %>%
+  mutate(
+    across(c(estimate, lower, upper), pnorm),
+    Class = factor(class_name(k), levels = class_levels))
+
+# Observed severity quantiles adjusted to the curves' reference (each
+# observation's own sex, education, and practice effects replaced by its
+# class's mean sex and education effects at the first assessment), with
+# each participant's modal class
+obs <- observed_adjusted(fit, K) %>%
+  mutate(Q = Q_adj) %>%
+  select(id, k, outcome, age, Q) %>%
+  left_join(distinct(traj, outcome, Outcome), by = "outcome") %>%
+  mutate(Class = factor(class_name(k), levels = class_levels))
+
+age_window <- c(50, 95)
+
+# Observation-density strips below the y = 0 line: one strip per level of
+# strip_var within each panel, shaded by the square root of the number of
+# observations per half-year of age, relative to the strip's maximum.
+density_strips <- function(panel_var, strip_var, height = 0.03, gap = 0.008) {
+  levs <- levels(obs[[strip_var]])
+  obs %>%
+    filter(age >= age_window[1], age <= age_window[2]) %>%
+    mutate(bin = floor(age * 2) / 2) %>%
+    count(.data[[panel_var]], .data[[strip_var]], bin) %>%
+    group_by(.data[[panel_var]], .data[[strip_var]]) %>%
+    mutate(alpha = sqrt(n / max(n))) %>%
+    ungroup() %>%
+    mutate(i = match(.data[[strip_var]], levs),
+      ymax = -0.015 - (i - 1) * (height + gap), ymin = ymax - height)
+}
+strip_layer <- function(strips, fill_var) geom_rect(data = strips,
+  aes(xmin = bin, xmax = bin + 0.5, ymin = ymin, ymax = ymax,
+    fill = .data[[fill_var]], alpha = alpha),
+  inherit.aes = FALSE, show.legend = FALSE)
+wrap_strip <- label_wrap_gen(width = 14)
+```
+
+```{r}
+#| label: fig-by-outcome
+#| fig-cap: "Class trajectories by outcome (median severity quantile and 95% confidence band). Strips below zero: density of observation ages, one strip per class (top to bottom in legend order)."
+#| fig-height: 4.2
+ggplot(traj, aes(x = age, y = estimate, colour = Class, fill = Class)) +
+  strip_layer(density_strips("Outcome", "Class"), "Class") +
+  geom_ribbon(aes(ymin = lower, ymax = upper, alpha = 0.2), colour = NA) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ Outcome, nrow = 1, labeller = wrap_strip) +
+  scale_alpha_identity() +
+  scale_y_continuous(breaks = seq(0, 1, 0.25)) +
+  coord_cartesian(xlim = age_window, ylim = c(-0.12, 1)) +
+  scale_colour_manual(values = class_colors, name = NULL) +
+  scale_fill_manual(values = class_colors, name = NULL) +
+  guides(colour = guide_legend(nrow = 2), fill = guide_legend(nrow = 2)) +
+  labs(x = "Age", y = "Severity quantile") +
+  theme_bw() +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+```{r}
+#| label: fig-by-class
+#| fig-cap: "Class trajectories by class (median severity quantile and 95% confidence band). Strips below zero: density of the class's observation ages, one strip per outcome in legend order."
+#| fig-height: 4.6
+ggplot(traj, aes(x = age, y = estimate, colour = Outcome, fill = Outcome)) +
+  strip_layer(density_strips("Class", "Outcome", height = 0.022, gap = 0.006), "Outcome") +
+  geom_ribbon(aes(ymin = lower, ymax = upper, alpha = 0.15), colour = NA) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ Class, nrow = 1) +
+  scale_alpha_identity() +
+  scale_y_continuous(breaks = seq(0, 1, 0.25)) +
+  coord_cartesian(xlim = age_window, ylim = c(-0.16, 1)) +
+  scale_colour_manual(values = jama_colors, name = NULL) +
+  scale_fill_manual(values = jama_colors, name = NULL) +
+  labs(x = "Age", y = "Severity quantile") +
+  theme_bw() +
+  theme(legend.position = "bottom", legend.text = element_text(size = 9),
+    panel.grid.minor = element_blank()) +
+  guides(colour = guide_legend(nrow = 2), fill = guide_legend(nrow = 2))
+```
+
+### Trajectories with observed data
+
+The same class mean curves over the observed severity quantiles of the
+participants assigned to each class: every observation as a faint dot,
+and spaghetti lines for a random sample of 100 participants per class
+(the same participants across outcomes). Observations are adjusted to the
+curves' reference: each observation's own sex, education, and practice
+effects are replaced by its class's average sex and education effects at
+the first assessment. Participant-level random effects are not removed, so
+the scatter around the curves includes between-person differences as well
+as measurement error.
+
+```{r}
+#| label: fig-observed
+#| fig-cap: "Class mean trajectories (line and 95% band) with all observations (dots) and spaghetti for 100 randomly sampled participants per class. Severity quantile; higher is worse."
+#| fig-height: 9.5
+set.seed(20261009)
+spaghetti_ids <- obs %>%
+  distinct(id, Class) %>%
+  group_by(Class) %>%
+  slice_sample(n = 100) %>%
+  ungroup() %>%
+  pull(id)
+
+ggplot(traj, aes(x = age, y = estimate)) +
+  geom_point(data = obs, aes(y = Q), size = 0.3, alpha = 0.06, colour = "grey30") +
+  geom_line(data = filter(obs, id %in% spaghetti_ids), aes(y = Q, group = id),
+    linewidth = 0.25, alpha = 0.5, colour = "grey45") +
+  geom_point(data = filter(obs, id %in% spaghetti_ids), aes(y = Q),
+    size = 0.5, alpha = 0.6, colour = "grey45") +
+  geom_ribbon(aes(ymin = lower, ymax = upper, fill = Class), alpha = 0.3) +
+  geom_line(aes(colour = Class), linewidth = 1.1) +
+  facet_grid(Class ~ Outcome, labeller = labeller(Outcome = wrap_strip, Class = wrap_strip)) +
+  coord_cartesian(xlim = age_window, ylim = c(0, 1)) +
+  scale_colour_manual(values = class_colors, guide = "none") +
+  scale_fill_manual(values = class_colors, guide = "none") +
+  labs(x = "Age", y = "Severity quantile") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank(), strip.text.y = element_text(size = 8))
+```
+
+The healthy, amyloid-rising class's memory curve improves from about 57
+to 70 before declining. This is residual practice effect, strongest in the
+healthiest and most often retested class: younger unimpaired participants
+keep improving over about five retests, and a single indicator removes
+only the first gain.
+
+## Characteristics by class
+
+Etiology is the last recorded primary etiology (`NACCETPR`) over all UDS
+visits, so it uses information from after the first visit; it is shown to
+describe the classes, not used in the model.
+
+```{r}
+#| label: tbl-characteristics
+#| tbl-cap: "Participant characteristics by modal class."
+last_etiology <- uds_ftldlbd %>%
+  arrange(NACCID, VISITDATE) %>%
+  group_by(NACCID) %>%
+  summarise(etiology = last(na.omit(as.character(NACCETPR))), .groups = "drop") %>%
+  mutate(`Last primary etiology` = case_when(
+    is.na(etiology) | etiology == "Missing/unknown" ~ NA_character_,
+    grepl("^Not applicable", etiology) ~ "Not impaired",
+    grepl("^Alzheimer", etiology) ~ "AD",
+    grepl("^FTLD|^Corticobasal|^Progressive supranuclear", etiology) ~ "FTLD spectrum",
+    grepl("^Lewy", etiology) ~ "Lewy body disease",
+    grepl("^Vascular", etiology) ~ "Vascular",
+    grepl("^Limbic-predominant", etiology) ~ "LATE",
+    TRUE ~ "Other") %>%
+    factor(levels = c("Not impaired", "AD", "FTLD spectrum", "Lewy body disease",
+      "Vascular", "LATE", "Other")))
+
+followup <- ddl %>%
+  filter(!is.na(Y)) %>%
+  group_by(id) %>%
+  summarise(`Follow-up (years)` = max(years) - min(years),
+    `Visits with any outcome` = n_distinct(age), .groups = "drop")
+
+ddl %>%
+  distinct(id, NACCID, Dx, age0, SEX, EDUC, RACE, HISPANIC, APOE_group) %>%
+  mutate(CLARiTI = if_else(NACCID %in% clariti_ids, "Yes", "No")) %>%
+  left_join(fit$pprob %>% select(id, class), by = "id") %>%
+  mutate(Class = factor(class_label[as.character(class)], levels = label_levels)) %>%
+  left_join(last_etiology %>% select(NACCID, `Last primary etiology`), by = "NACCID") %>%
+  left_join(followup, by = "id") %>%
+  select(Class, `Age at first visit` = age0, Sex = SEX, `Education (years)` = EDUC,
+    Race = RACE, Hispanic = HISPANIC, `APOE group` = APOE_group,
+    `Diagnosis at first visit` = Dx, `Last primary etiology`, CLARiTI,
+    `Follow-up (years)`, `Visits with any outcome`) %>%
+  tbl_summary(by = Class,
+    statistic = list(all_continuous() ~ "{median} ({p25}, {p75})",
+      all_categorical() ~ "{n} ({p}%)"),
+    digits = all_continuous() ~ 1,
+    missing_text = "(Missing)") %>%
+  add_overall(last = TRUE) %>%
+  bold_labels()
+```
+
+## APOE and class membership {#sec-apoe}
+
+Odds ratios for class membership by APOE group, relative to e3e3. The
+model estimates each class against the last class; the contrasts shown
+(each class against amyloid-negative aging, and early- against late-onset
+AD) are computed from those estimates and their covariance matrix.
+
+```{r}
+#| label: apoe-contrasts
+b <- fit$best
+V <- vcov(fit)
+groups <- c("e2 carrier", "e4 heterozygote", "e4e4")
+# coefficient index of APOE group g for class k (NA for the reference class)
+idx <- function(g, k) {
+  if (k == K) return(NA)
+  match(sprintf("APOE_group%s class%d", g, k), names(b))
+}
+contrast <- function(g, k, ref) {
+  w <- numeric(length(b))
+  if (!is.na(idx(g, k))) w[idx(g, k)] <- 1
+  if (!is.na(idx(g, ref))) w[idx(g, ref)] <- w[idx(g, ref)] - 1
+  est <- sum(w * b); se <- sqrt(drop(t(w) %*% V %*% w))
+  tibble(OR = exp(est), lower = exp(est - 1.96 * se), upper = exp(est + 1.96 * se))
+}
+apoe_or <- tribble(
+  ~comparison,                                        ~k,     ~ref,
+  "Healthy, amyloid rising vs amyloid-negative aging", rising, healthy,
+  "Early-onset AD vs amyloid-negative aging",          early,  healthy,
+  "Late-onset AD vs amyloid-negative aging",           late,   healthy,
+  "Early-onset vs late-onset AD",                      early,  late) %>%
+  mutate(comparison = factor(comparison, levels = comparison)) %>%
+  expand_grid(g = groups) %>%
+  mutate(res = pmap(list(g, k, ref), contrast)) %>%
+  unnest(res) %>%
+  mutate(g = factor(g, levels = groups))
+```
+
+```{r}
+#| label: tbl-apoe
+#| tbl-cap: "APOE group odds ratios (95% CI) for class membership, relative to e3e3."
+apoe_or %>%
+  mutate(`OR (95% CI)` = sprintf("%.2f (%.2f, %.2f)", OR, lower, upper)) %>%
+  select(comparison, `APOE group` = g, `OR (95% CI)`) %>%
+  pivot_wider(names_from = comparison, values_from = `OR (95% CI)`) %>%
+  kable(align = "lccc")
+```
+
+```{r}
+#| label: fig-apoe
+#| fig-cap: "APOE group odds ratios (point and 95% CI, log scale) for class membership, relative to e3e3."
+#| fig-height: 3.2
+ggplot(apoe_or, aes(x = OR, y = fct_rev(g))) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = 0.2) +
+  geom_point(size = 2.2) +
+  facet_wrap(~ comparison, nrow = 1, labeller = label_wrap_gen(width = 24)) +
+  scale_x_log10(breaks = c(0.5, 1, 2, 5, 10, 20, 50), labels = c("0.5", "1", "2", "5", "10", "20", "50")) +
+  labs(x = "Odds ratio (log scale)", y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+```
+
+## Covariate effects
+
+Effects shared across classes, on the $Z$ severity scale (higher is
+worse).
+
+```{r}
+#| label: covariate-effects
+se <- sqrt(diag(V))
+starts <- which(names(b) == "intercept class1")[-1]  # first is class membership
+ends <- c(starts[-1] - 1, length(b))
+covariate_effects <- map_dfr(seq_along(starts), function(j) {
+  i <- starts[j]:ends[j]
+  i <- i[grepl("^SEX|^EDUC$|^retest", names(b)[i])]
+  tibble(outcome = outcome_specs$outcome[j], term = names(b)[i], est = b[i], se = se[i])
+}) %>%
+  left_join(distinct(traj, outcome, Outcome), by = "outcome") %>%
+  mutate(
+    term = recode(term, SEXFemale = "Female (vs male)", EDUC = "Education (per year)",
+      retest4 = "Retest (vs first assessment)", retest5 = "Retest (vs first assessment)") %>%
+      factor(levels = c("Female (vs male)", "Education (per year)", "Retest (vs first assessment)")),
+    lower = est - 1.96 * se, upper = est + 1.96 * se)
+```
+
+```{r}
+#| label: tbl-covariates
+#| tbl-cap: "Sex, education, and practice effects by outcome (estimate and 95% CI on the Z scale)."
+covariate_effects %>%
+  mutate(value = sprintf("%.3f (%.3f, %.3f)", est, lower, upper)) %>%
+  select(Outcome, term, value) %>%
+  pivot_wider(names_from = term, values_from = value, values_fill = "") %>%
+  kable(align = "lccc")
+```
+
+```{r}
+#| label: fig-covariates
+#| fig-cap: "Sex, education, and practice effects by outcome (point and 95% CI on the Z scale; negative is less severe). Note the different x-axis scales."
+#| fig-height: 3
+ggplot(covariate_effects, aes(x = est, y = fct_rev(Outcome))) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = 0.2) +
+  geom_point(size = 2.2) +
+  facet_wrap(~ term, nrow = 1, scales = "free_x", labeller = label_wrap_gen(width = 22)) +
+  labs(x = "Effect on Z severity scale", y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+```
+
+# What drives class membership {#sec-attribution}
+
+Given class, the five outcomes are independent, so each participant's
+posterior log-odds of class $k$ versus class $l$ splits exactly into one
+term per input:
+$$
+\log\frac{P(c_i = k \mid \text{data})}{P(c_i = l \mid \text{data})}
+= \log\frac{\pi_{ik}}{\pi_{il}} + \sum_{j=1}^{5} \log\frac{f_{jk}(\mathbf Z_{ij})}{f_{jl}(\mathbf Z_{ij})},
+$$
+the APOE (class-membership) term plus one log-likelihood ratio per
+outcome; an outcome a participant does not have contributes zero. On the
+log-odds scale these terms are the inputs' Shapley values. On the
+posterior-probability scale, exact Shapley values are computed over all
+$2^6 = 64$ subsets of the six inputs (APOE and five outcomes), where an
+input left out drops its term (APOE left out: the average prior class
+probabilities). The outcome likelihoods $f_{jk}$ are computed from the
+fitted parameters; they reproduce the model's posterior class
+probabilities and log-likelihood exactly.
+
+```{r}
+#| label: attribution
+# log f_jk for each participant (rows), outcome (columns), and class
+outcome_class_loglik <- function(fit, K) {
+  b <- fit$best; nb <- names(b)
+  starts <- which(nb == "intercept class1")[-1]
+  ends <- c(starts[-1] - 1, length(b))
+  ids <- sort(unique(wide_qz$id))
+  out <- array(0, dim = c(length(ids), nrow(outcome_specs), K),
+    dimnames = list(id = ids, outcome = outcome_specs$y, class = seq_len(K)))
+  for (j in seq_len(nrow(outcome_specs))) {
+    p <- b[starts[j]:ends[j]]; pn <- names(p)
+    y <- outcome_specs$y[j]
+    d <- wide_qz %>% filter(!is.na(.data[[y]])) %>% arrange(id, age)
+    fixed_terms <- setdiff(all.vars(as.formula(outcome_specs$fixed[j]))[-1], c("ns2_1", "ns2_2", "SEX"))
+    xb_common <- (d$SEX == "Female") * p["SEXFemale"] +
+      drop(as.matrix(d[, fixed_terms]) %*% p[fixed_terms])
+    sigma2 <- p["stderr"]^2
+    vc <- p[grepl("^varcov", pn)]  # variances and covariance of the random effects
+    slope <- grepl("age_c", outcome_specs$random[j])
+    Sigma <- if (slope) matrix(c(vc[1], vc[2], vc[2], vc[3]), 2) else matrix(vc[1], 1)
+    rows <- split(seq_len(nrow(d)), d$id)
+    for (k in seq_len(K)) {
+      r <- d[[y]] - (p[paste0("intercept class", k)] + d$ns2_1 * p[paste0("ns2_1 class", k)] +
+        d$ns2_2 * p[paste0("ns2_2 class", k)] + xb_common)
+      out[names(rows), j, k] <- vapply(rows, function(i) {
+        W <- if (slope) cbind(1, d$age_c[i]) else matrix(1, length(i), 1)
+        R <- chol(W %*% Sigma %*% t(W) + diag(sigma2, length(i)))
+        z <- backsolve(R, r[i], transpose = TRUE)
+        -0.5 * (length(i) * log(2 * pi) + 2 * sum(log(diag(R))) + sum(z^2))
+      }, numeric(1))
+    }
+  }
+  out
+}
+# log prior class probabilities from the class-membership model
+log_prior <- function(fit, K, ids) {
+  b <- fit$best[seq_len(which(names(fit$best) == "intercept class1")[2] - 1)]
+  X <- model.matrix(~ APOE_group, wide_qz %>% distinct(id, APOE_group) %>%
+    filter(id %in% ids) %>% arrange(id))
+  eta <- cbind(sapply(seq_len(K - 1), function(k)
+    drop(X %*% b[grepl(paste0(" class", k, "$"), names(b))])), 0)
+  eta - log(rowSums(exp(eta)))
+}
+
+LL <- outcome_class_loglik(fit, K)
+ids <- as.numeric(dimnames(LL)$id)
+LP <- log_prior(fit, K, ids)
+softmax <- function(x) { x <- exp(x - apply(x, 1, max)); x / rowSums(x) }
+post <- softmax(LP + apply(LL, c(1, 3), sum))
+pp <- as.matrix(fit$pprob[match(ids, fit$pprob$id), grep("^probYT", names(fit$pprob))])
+stopifnot(max(abs(post - pp)) < 1e-8)
+
+assigned <- fit$pprob$class[match(ids, fit$pprob$id)]
+input_names <- c("APOE", "Hippocampal atrophy", "Amyloid PET", "Tau PET", "Memory", "Executive function")
+# which inputs each participant has (APOE: everyone)
+has <- cbind(TRUE, sapply(outcome_specs$y, function(y) ids %in% wide_qz$id[!is.na(wide_qz[[y]])]))
+colnames(has) <- input_names
+stopifnot(nrow(has) == length(ids))
+
+# exact Shapley values on the probability scale, for each participant's assigned class
+n_in <- length(input_names)
+masks <- as.matrix(expand.grid(rep(list(c(FALSE, TRUE)), n_in)))
+avg_prior <- matrix(log(colMeans(exp(LP))), nrow(LP), K, byrow = TRUE)
+v <- apply(masks, 1, function(m) {
+  lp <- if (m[1]) LP else avg_prior
+  for (j in which(m[-1])) lp <- lp + LL[, j, ]
+  softmax(lp)[cbind(seq_along(ids), assigned)]
+})
+shap <- sapply(seq_len(n_in), function(f) {
+  without <- which(!masks[, f])
+  with_f <- sapply(without, function(r) { m <- masks[r, ]; m[f] <- TRUE; which(apply(masks, 1, identical, m)) })
+  w <- factorial(rowSums(masks[without, , drop = FALSE])) *
+    factorial(n_in - rowSums(masks[without, , drop = FALSE]) - 1) / factorial(n_in)
+  drop((v[, with_f] - v[, without]) %*% w)
+})
+colnames(shap) <- input_names
+stopifnot(max(abs(rowSums(shap) - (v[, ncol(v)] - v[, 1]))) < 1e-8)
+
+severity <- sapply(outcome_specs$y, function(y)
+  (wide_qz %>% group_by(id) %>% summarise(q = mean(pnorm(.data[[y]]), na.rm = TRUE)) %>%
+    slice(match(ids, id)))$q)
+e4 <- (wide_qz %>% distinct(id, APOE_group) %>% slice(match(ids, id)))$APOE_group
+shap_long <- as_tibble(shap) %>%
+  mutate(id = ids, Class = factor(class_label[as.character(assigned)], levels = label_levels)) %>%
+  pivot_longer(all_of(input_names), names_to = "Input", values_to = "shap") %>%
+  mutate(Input = factor(Input, levels = rev(input_names))) %>%
+  left_join(
+    as_tibble(severity) %>% setNames(input_names[-1]) %>%
+      mutate(id = ids, APOE = c(e3e3 = 0, `e2 carrier` = 0, `e4 heterozygote` = 0.5, e4e4 = 1)[as.character(e4)]) %>%
+      pivot_longer(all_of(input_names), names_to = "Input", values_to = "value") %>%
+      mutate(Input = factor(Input, levels = rev(input_names))),
+    by = c("id", "Input")) %>%
+  filter(!is.na(value))
+```
+
+## Pairwise importance on the log-odds scale
+
+For each pair of classes, the mean absolute log-odds contribution of each
+input among participants assigned to either class of the pair: over
+everyone (an outcome a participant lacks counts as 0), and over only
+those with that outcome.
+
+```{r}
+#| label: fig-attribution-pairs
+#| fig-cap: "Mean absolute contribution to the posterior log-odds between each pair of classes, among participants assigned to either class. Filled: all participants (missing outcome = 0); open: participants with that outcome."
+#| fig-height: 6
+pairs <- combn(class_order, 2)
+pair_imp <- map_dfr(seq_len(ncol(pairs)), function(q) {
+  k <- pairs[1, q]; l <- pairs[2, q]
+  sel <- assigned %in% c(k, l)
+  contrib <- cbind(LP[, k] - LP[, l], LL[, , k] - LL[, , l])[sel, ]
+  colnames(contrib) <- input_names
+  tibble(Pair = sprintf("%s vs\n%s", class_label[as.character(k)], class_label[as.character(l)]),
+    Input = factor(input_names, levels = rev(input_names)),
+    `All participants` = colMeans(abs(contrib)),
+    `With outcome` = colSums(abs(contrib)) / colSums(has[sel, ]))
+}) %>%
+  mutate(Pair = factor(Pair, levels = unique(Pair)))
+pair_imp %>%
+  pivot_longer(c(`All participants`, `With outcome`), names_to = "Base", values_to = "imp") %>%
+  ggplot(aes(x = imp, y = Input, shape = Base)) +
+  geom_point(size = 2.2) +
+  scale_shape_manual(values = c(`All participants` = 16, `With outcome` = 1), name = NULL) +
+  facet_wrap(~ Pair, nrow = 2) +
+  labs(x = "Mean |log-odds contribution|", y = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+## Participant-level Shapley values
+
+Shapley values on the probability scale: how much each input moves a
+participant's posterior probability of their assigned class, starting
+from the average prior probability of that class (they sum to the
+difference). Points are participants with that input; colour is the
+participant's mean observed severity quantile for the outcome (for APOE:
+0 = no e4, 0.5 = one e4, 1 = e4e4).
+
+```{r}
+#| label: fig-attribution-beeswarm
+#| fig-cap: "Shapley values (change in posterior probability of the assigned class) by input and assigned class. Colour: mean observed severity quantile (APOE: e4 dose)."
+#| fig-height: 4.4
+#| fig-width: 11
+ggplot(shap_long, aes(x = shap, y = Input, colour = value)) +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_jitter(height = 0.3, width = 0, size = 0.35, alpha = 0.35) +
+  facet_wrap(~ Class, nrow = 1, labeller = label_wrap_gen(width = 16)) +
+  scale_x_continuous(breaks = c(-0.5, 0, 0.5)) +
+  scale_colour_viridis_c(option = "plasma", name = "Severity /\ne4 dose", limits = c(0, 1)) +
+  labs(x = "Shapley value (posterior probability of assigned class)", y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+```
+
+```{r}
+#| label: tbl-attribution-summary
+#| tbl-cap: "Mean absolute Shapley value (probability scale) by input and assigned class, among participants with the input, and the share of participants who would change class if that input were left out."
+loo <- sapply(seq_len(n_in), function(f) {
+  m <- rep(TRUE, n_in); m[f] <- FALSE
+  lp <- if (m[1]) LP else avg_prior
+  for (j in which(m[-1])) lp <- lp + LL[, j, ]
+  max.col(lp, ties.method = "first") != assigned
+})
+colnames(loo) <- input_names
+shap_long %>%
+  group_by(Input = factor(Input, levels = input_names), Class) %>%
+  summarise(v = mean(abs(shap)), .groups = "drop") %>%
+  pivot_wider(names_from = Class, values_from = v) %>%
+  left_join(tibble(Input = factor(input_names, levels = input_names),
+    `Change class if left out (%)` = 100 * colMeans(loo)), by = "Input") %>%
+  kable(digits = c(0, 3, 3, 3, 3, 1))
+```
+
+# From three classes to four {#sec-k3-k4}
+
+```{r}
+#| label: tbl-k3-k4
+#| tbl-cap: "Cross-classification of modal class assignments, K = 3 (rows) by K = 4 (columns)."
+k3_info <- class_summary(fits$K3)
+k3_healthy <- k3_info$class[which.max(k3_info$n)]
+k3_early <- k3_info$class[which.min(k3_info$median_age0)]
+k3_label <- function(k) factor(case_when(k == k3_healthy ~ "Healthy aging (K = 3)",
+  k == k3_early ~ "Early-onset AD (K = 3)", TRUE ~ "Late-onset AD (K = 3)"),
+  levels = c("Healthy aging (K = 3)", "Early-onset AD (K = 3)", "Late-onset AD (K = 3)"))
+tibble(K3 = k3_label(fits$K3$pprob$class),
+  K4 = factor(class_label[as.character(fit$pprob$class)], levels = label_levels)) %>%
+  count(K3, K4) %>%
+  pivot_wider(names_from = K4, values_from = n, values_fill = 0) %>%
+  rename(` ` = K3) %>%
+  kable(format.args = list(big.mark = ","))
+```
+
+{{< include _ppc-section.qmd >}}
+
+# Caveats and next steps
+
+- **No LATE-like class yet.** The extra class at $K = 4$ splits the
+  healthy group by amyloid accumulation. The five-class fit (running) is
+  the next chance for an amyloid-negative neurodegenerative class.
+- **Less clean classification.** Entropy and mean posterior probability
+  fall from $K = 3$ to $K = 4$; the two healthy classes overlap most.
+- **Residual practice effect**, strongest in the healthy, amyloid-rising
+  class's memory trajectory. A term in log(1 + prior assessments) would
+  capture the gains that accumulate over several retests.
+- **PET coverage.** About half the participants have amyloid or tau PET,
+  so the amyloid-based distinction between the two healthy classes rests
+  on fewer participants than the cognitive one.
+- **Selection.** Participants are ADRC volunteers; young participants are
+  mostly healthy controls or have established early-onset dementia, which
+  shapes the early-onset class.

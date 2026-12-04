@@ -1,0 +1,339 @@
+---
+title: "Memory and Executive Function Composites Across UDS Versions"
+subtitle: "Is the PHC harmonization of the UDS v3 neuropsychological battery complete?"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Code"
+    fig-width: 10
+execute:
+  echo: true
+  warning: false
+  message: false
+params:
+  sample: "nacc"   # "nacc": every NACC participant with PHC cognition; "model": the latent-class model sample
+---
+
+<!--
+Descriptive figures for the UDS version offset found in the joint dropout
+model's posterior predictive checks (designs/joint-dropout/ppc-dropout.R).
+Built directly from the NACCADRC package data (phc_cognition, uds_ftldlbd),
+so the derivation can be traced without the modeling pipeline. No models
+are fit here. Render with -P sample:model to restrict to the participants in
+the latent-class models (needs clariti-long-atn-union-data.RDS from
+build-data.R).
+-->
+
+```{r}
+#| label: setup
+library(NACCADRC)
+library(tidyverse)
+theme_set(theme_minimal(base_size = 12) + theme(panel.grid.minor = element_blank()))
+data(phc_cognition, uds_ftldlbd, data_release_date, package = "NACCADRC")
+uds <- nacc_na(uds_ftldlbd)   # coded missing values (e.g. -4, 9999) to NA
+uds3_start <- as.Date("2015-03-01")   # UDS v3 introduced; most of the battery replaced
+ver_cols <- c("UDS v1/v2" = "#4477AA", "UDS v3" = "#CC6677")
+```
+
+# Data
+
+Scores are the ADSP Phenotype Harmonization Consortium (PHC) memory and
+executive function composites (`phc_cognition`: `PHC_MEM`, `PHC_EXF`),
+co-calibrated across UDS versions, in their published orientation (higher =
+better). Each PHC visit is linked to its UDS visit (`uds_ftldlbd`, by
+`NACCID` and `NACCVNUM`) for:
+
+* the visit date (`VISITDATE`) and age at the visit (from `BIRTHDATE`);
+* the UDS form version (`FORMVER`: 1 and 2 share most of the
+  neuropsychological battery; 3 and 3.2 are UDS v3) and packet (`PACKET`);
+  only in-person visits are used (initial and follow-up packets `I`, `F`,
+  `I4`; telephone packets have almost no PHC scores);
+* the baseline diagnosis: `NACCUDSD` at the participant's first UDS visit
+  with a diagnosis, collapsed to normal cognition, MCI/impaired (MCI,
+  impaired-not-MCI, behavioral impairment only), and dementia;
+* education (`EDUC`, first non-missing).
+
+```{r}
+#| label: data
+visit_info <- uds %>%
+  select(NACCID, NACCVNUM, VISITDATE, FORMVER, PACKET, BIRTHDATE) %>%
+  distinct(NACCID, NACCVNUM, .keep_all = TRUE)
+dx0 <- uds %>% filter(!is.na(NACCUDSD)) %>% arrange(NACCID, VISITDATE) %>%
+  distinct(NACCID, .keep_all = TRUE) %>%
+  transmute(NACCID, Dx = case_when(
+    NACCUDSD == "Normal cognition" ~ "Normal",
+    NACCUDSD == "Dementia" ~ "Dementia",
+    TRUE ~ "MCI/impaired") %>% factor(c("Normal", "MCI/impaired", "Dementia")))
+educ <- uds %>% filter(!is.na(EDUC)) %>% arrange(NACCID, NACCVNUM) %>%
+  distinct(NACCID, .keep_all = TRUE) %>% select(NACCID, EDUC)
+
+visits <- phc_cognition %>%
+  select(NACCID, NACCVNUM, Memory = PHC_MEM, `Executive function` = PHC_EXF) %>%
+  distinct(NACCID, NACCVNUM, .keep_all = TRUE) %>%
+  inner_join(visit_info, by = c("NACCID", "NACCVNUM")) %>%
+  inner_join(dx0, by = "NACCID") %>%
+  left_join(educ, by = "NACCID")
+n_linked <- c(phc = nrow(distinct(phc_cognition, NACCID, NACCVNUM)), linked = nrow(visits))
+
+if (params$sample == "model") {
+  model_ids <- unique(readRDS("clariti-long-atn-union-data.RDS")$NACCID)
+  visits <- filter(visits, NACCID %in% model_ids)
+}
+
+cog <- visits %>%
+  filter(PACKET %in% c("I", "F", "I4"), FORMVER < 4, !is.na(VISITDATE), !is.na(BIRTHDATE)) %>%
+  pivot_longer(c(Memory, `Executive function`), names_to = "Outcome", values_to = "score") %>%
+  filter(!is.na(score)) %>%
+  mutate(Outcome = factor(Outcome, c("Memory", "Executive function")),
+    DATE = as.Date(VISITDATE),
+    age = as.numeric(DATE - BIRTHDATE) / 365.25,
+    version = factor(if_else(FORMVER < 3, "UDS v1/v2", "UDS v3"), names(ver_cols))) %>%
+  arrange(NACCID, Outcome, DATE)
+```
+
+```{r}
+#| label: tbl-data
+#| tbl-cap: "Analysis data."
+cog %>% group_by(Outcome) %>%
+  summarise(participants = n_distinct(NACCID), visits = n(),
+    `UDS v1/v2 visits` = sum(version == "UDS v1/v2"), `UDS v3 visits` = sum(version == "UDS v3"),
+    `participants with both` = sum(tapply(version, NACCID, n_distinct) == 2)) %>%
+  knitr::kable(format.args = list(big.mark = ","))
+```
+
+PHC visits: `r format(n_linked[["phc"]], big.mark = ",")`, of which
+`r format(n_linked[["linked"]], big.mark = ",")` link to a UDS visit with a
+baseline diagnosis. Sample: `r if (params$sample == "model") "participants in the latent-class models" else "all NACC participants with PHC cognition"`;
+NACCADRC data release `r data_release_date`.
+
+The changeover to UDS v3 was gradual: centers switched forms over 2015, so
+the visit date only approximates the version (@tbl-changeover). The
+analyses below use `FORMVER`.
+
+```{r}
+#| label: tbl-changeover
+#| tbl-cap: "In-person visits with an executive function score by form version and visit quarter, around the introduction of UDS v3 (March 2015)."
+cog %>% filter(Outcome == "Executive function", DATE >= as.Date("2014-07-01"), DATE < as.Date("2016-07-01")) %>%
+  mutate(quarter = paste0(format(DATE, "%Y"), " Q", lubridate::quarter(DATE))) %>%
+  count(quarter, version) %>% pivot_wider(names_from = version, values_from = n, values_fill = 0) %>%
+  knitr::kable(format.args = list(big.mark = ","))
+```
+
+# Summary
+
+If the harmonization were complete, a participant's composite scores would
+continue smoothly across the change of form version. The figures show:
+
+* **Executive function drops at the switch to UDS v3**: within the same
+  people followed across it (@fig-spaghetti, @fig-change), by about 0.13
+  composite units in normal and MCI/impaired participants and 0.25 in
+  participants with dementia (@tbl-offset); in cognitively normal
+  participants by calendar date (@fig-calendar); and at entry within each
+  diagnosis (@fig-entry).
+* **Memory drops less within person and changes shape.** Across the switch
+  the same people score about 0.07 lower in every diagnosis group
+  (@tbl-offset). Under UDS v1/v2 the memory composite is coarse and bunched
+  near a ceiling (horizontal bands in @fig-calendar, a narrow peak in
+  normal participants in @fig-entry); under UDS v3 it is continuous and
+  reaches higher scores. Cross-sectionally, UDS v3 entrants score *higher*
+  on memory, the opposite of the within-person change: the v1/v2 ceiling
+  and recruitment (below) both favor later entrants.
+* **Recruitment did change** (@tbl-recruit): later entrants are younger,
+  slightly more educated, and less often demented at entry. Comparisons
+  between cohorts (@fig-calendar, @fig-entry) mix this with the battery
+  change; the within-person comparisons (@fig-spaghetti, @fig-change) do
+  not, and are the evidence for the harmonization offset.
+
+# Calendar time
+
+```{r}
+#| label: fig-calendar
+#| fig-cap: "Cognitively normal participants aged 65-80: every in-person visit (points) and quarterly means with 95% intervals, by visit date. Lines: local regression by form version; dashed: introduction of UDS v3 (March 2015)."
+#| fig-height: 6
+cn <- cog %>% filter(Dx == "Normal", age >= 65, age < 80, DATE >= as.Date("2006-01-01"),
+  DATE < as.Date("2025-01-01"))
+qmeans <- cn %>% mutate(q = lubridate::floor_date(DATE, "quarter")) %>%
+  group_by(Outcome, q) %>%
+  summarise(m = mean(score), se = sd(score) / sqrt(n()), n = n(), .groups = "drop") %>%
+  filter(n >= 30)
+ggplot(cn, aes(DATE, score)) +
+  geom_point(alpha = 0.03, size = 0.5, colour = "grey30") +
+  geom_pointrange(data = qmeans, aes(q, m, ymin = m - 1.96 * se, ymax = m + 1.96 * se),
+    size = 0.2, colour = "black", inherit.aes = FALSE) +
+  geom_smooth(aes(colour = version), method = "loess", span = 0.6, se = TRUE) +
+  geom_vline(xintercept = uds3_start, linetype = "dashed", colour = "grey40") +
+  scale_colour_manual(values = ver_cols, name = NULL) +
+  facet_wrap(~ Outcome, ncol = 1) +
+  coord_cartesian(ylim = c(-0.5, 2)) +
+  labs(x = "Visit date", y = "PHC composite (higher = better)") +
+  theme(legend.position = "top")
+```
+
+Executive function steps down at the switch to UDS v3 and stays flat
+afterwards. Memory has no step in the mean, but its distribution changes:
+under UDS v1/v2 the scores fall on a small set of values (horizontal
+bands); under UDS v3 they are continuous and spread further upward. These
+are different people at each date, so the means also reflect who was being
+followed (the gap in 2020 is the COVID-19 pause in in-person visits).
+
+# Participants followed across the change
+
+Each participant's switch is their first UDS v3 visit. Participants
+followed across it have at least two UDS v1/v2 visits in the 4 years before
+the switch and two UDS v3 visits in the 4 years after.
+
+```{r}
+#| label: spanners
+spanners <- cog %>% group_by(NACCID, Outcome) %>%
+  filter(any(version == "UDS v3"), any(version == "UDS v1/v2")) %>%
+  mutate(years_switch = as.numeric(DATE - min(DATE[version == "UDS v3"])) / 365.25) %>%
+  filter(abs(years_switch) <= 4) %>%
+  filter(sum(version == "UDS v1/v2") >= 2, sum(version == "UDS v3") >= 2) %>%
+  mutate(dev = score - mean(score[version == "UDS v1/v2"])) %>%   # from own pre-switch mean
+  ungroup()
+```
+
+```{r}
+#| label: fig-spaghetti
+#| fig-cap: "Participants followed across their switch to UDS v3 (dashed): scores relative to each participant's own UDS v1/v2 mean. Grey lines: a random sample of 60 participants per panel. Points and bars: mean and 95% interval by half-year (at least 10 visits). The expected decline with age shows as a downward slope, a harmonization offset as a step at 0."
+#| fig-height: 7
+set.seed(1)
+show <- spanners %>% distinct(NACCID, Outcome, Dx) %>% group_by(Outcome, Dx) %>%
+  slice_sample(n = 60) %>% ungroup()
+bins <- spanners %>% mutate(b = (floor(years_switch * 2) + 0.5) / 2) %>%
+  group_by(Outcome, Dx, b, version) %>%
+  summarise(m = mean(dev), se = sd(dev) / sqrt(n()), n = n(), .groups = "drop") %>%
+  filter(n >= 10)
+ggplot(semi_join(spanners, show, by = c("NACCID", "Outcome")), aes(years_switch, dev)) +
+  geom_line(aes(group = NACCID), alpha = 0.25, colour = "grey50") +
+  geom_pointrange(data = bins, aes(b, m, ymin = m - 1.96 * se, ymax = m + 1.96 * se, colour = version),
+    inherit.aes = FALSE, size = 0.3) +
+  geom_hline(yintercept = 0, colour = "grey70") +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey40") +
+  scale_colour_manual(values = ver_cols, name = NULL) +
+  facet_grid(Outcome ~ Dx) +
+  coord_cartesian(ylim = c(-1.5, 1)) +
+  labs(x = "Years from the participant's first UDS v3 visit", y = "Score minus own UDS v1/v2 mean") +
+  theme(legend.position = "top")
+```
+
+```{r}
+#| label: tbl-spanners
+#| tbl-cap: "Participants in @fig-spaghetti."
+spanners %>% distinct(NACCID, Outcome, Dx) %>% count(Outcome, Dx) %>%
+  pivot_wider(names_from = Dx, values_from = n) %>%
+  knitr::kable(format.args = list(big.mark = ","))
+```
+
+## Change between consecutive visits
+
+The cleanest comparison uses consecutive in-person visits 0.75 to 1.5 years
+apart, both between March 2012 and March 2018: pairs with both visits
+under UDS v1/v2, pairs spanning the switch, and pairs with both under UDS
+v3. Over a year the expected decline is about the same for all three, so a
+harmonization offset shows up as a shift of the spanning pairs alone.
+
+```{r}
+#| label: fig-change
+#| fig-cap: "Change between consecutive in-person visits 0.75-1.5 years apart (March 2012 to March 2018), by the form versions of the two visits. Violins: distribution; black points and bars: mean and 95% interval. Negative = worse at the second visit."
+#| fig-height: 7
+pairs <- cog %>% group_by(NACCID, Outcome) %>%
+  mutate(d = score - lag(score), gap = as.numeric(DATE - lag(DATE)) / 365.25,
+    prev = lag(DATE), prev_version = lag(version)) %>%
+  ungroup() %>%
+  filter(!is.na(d), gap >= 0.75, gap <= 1.5,
+    prev >= uds3_start - 3 * 365.25, DATE < uds3_start + 3 * 365.25) %>%
+  mutate(type = case_when(
+      prev_version == "UDS v1/v2" & version == "UDS v1/v2" ~ "both v1/v2",
+      prev_version == "UDS v1/v2" & version == "UDS v3" ~ "spanning",
+      prev_version == "UDS v3" & version == "UDS v3" ~ "both v3") %>%
+    factor(c("both v1/v2", "spanning", "both v3"))) %>%
+  filter(!is.na(type))
+pm <- pairs %>% group_by(Outcome, Dx, type) %>%
+  summarise(m = mean(d), se = sd(d) / sqrt(n()), n = n(), .groups = "drop")
+ggplot(pairs, aes(type, d)) +
+  geom_violin(aes(fill = type), alpha = 0.5, colour = NA, scale = "width") +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_pointrange(data = pm, aes(type, m, ymin = m - 1.96 * se, ymax = m + 1.96 * se),
+    inherit.aes = FALSE, size = 0.4) +
+  geom_text(data = pm, aes(type, -1.45, label = paste0("n=", format(n, big.mark = ","))), size = 3,
+    colour = "grey30", inherit.aes = FALSE) +
+  scale_fill_manual(values = c(`both v1/v2` = "#4477AA", spanning = "#DDAA33", `both v3` = "#CC6677"),
+    guide = "none") +
+  facet_grid(Outcome ~ Dx) +
+  coord_cartesian(ylim = c(-1.5, 1)) +
+  labs(x = "Consecutive-visit pair", y = "Change in composite (second minus first)")
+```
+
+```{r}
+#| label: tbl-offset
+#| tbl-cap: "Offset at the switch: mean change of spanning pairs minus the average of the both-v1/v2 and both-v3 pairs (negative = scores worse under UDS v3), with its standard error and z."
+pm %>% select(Outcome, Dx, type, m, se) %>%
+  pivot_wider(names_from = type, values_from = c(m, se)) %>%
+  transmute(Outcome, Dx,
+    offset = m_spanning - (`m_both v1/v2` + `m_both v3`) / 2,
+    se = sqrt(se_spanning^2 + (`se_both v1/v2`^2 + `se_both v3`^2) / 4),
+    z = offset / se) %>%
+  knitr::kable(digits = c(0, 0, 3, 3, 1))
+```
+
+# Entry scores by cohort
+
+```{r}
+#| label: fig-entry
+#| fig-cap: "Score at the first in-person PHC visit, by the form version of that visit (UDS v3 split at 2020) and baseline diagnosis. Violins: distribution; black points and bars: mean and 95% interval. A harmonization offset moves every diagnosis group in the same direction at the UDS v3 cohorts; a change in recruitment would instead change the mix of diagnoses (@tbl-recruit)."
+#| fig-height: 7
+entry <- cog %>% group_by(NACCID, Outcome) %>% slice(1) %>% ungroup() %>%
+  mutate(cohort = case_when(
+      FORMVER < 2 ~ "UDS1",
+      FORMVER < 3 ~ "UDS2",
+      DATE < as.Date("2020-01-01") ~ "UDS3\nto 2019",
+      TRUE ~ "UDS3\n2020+") %>%
+    factor(c("UDS1", "UDS2", "UDS3\nto 2019", "UDS3\n2020+")))
+em <- entry %>% group_by(Outcome, Dx, cohort) %>%
+  summarise(m = mean(score), se = sd(score) / sqrt(n()), .groups = "drop")
+ggplot(entry, aes(cohort, score)) +
+  geom_violin(aes(fill = version), alpha = 0.5, colour = NA, scale = "width") +
+  geom_pointrange(data = em, aes(cohort, m, ymin = m - 1.96 * se, ymax = m + 1.96 * se),
+    inherit.aes = FALSE, size = 0.4) +
+  scale_fill_manual(values = ver_cols, guide = "none") +
+  facet_grid(Outcome ~ Dx) +
+  coord_cartesian(ylim = c(-3, 2.5)) +
+  labs(x = "Form version at entry", y = "PHC composite at entry (higher = better)")
+```
+
+```{r}
+#| label: tbl-recruit
+#| tbl-cap: "Who enrolled: age, education and baseline diagnosis by form version at entry (participants with an executive function score)."
+entry %>% filter(Outcome == "Executive function") %>%
+  mutate(cohort = fct_relabel(cohort, ~ gsub("\n", " ", .x))) %>% group_by(cohort) %>%
+  summarise(n = n(), `entry age` = mean(age), education = mean(EDUC, na.rm = TRUE),
+    `% normal` = 100 * mean(Dx == "Normal"), `% MCI/impaired` = 100 * mean(Dx == "MCI/impaired"),
+    `% dementia` = 100 * mean(Dx == "Dementia")) %>%
+  knitr::kable(digits = 1, format.args = list(big.mark = ","))
+```
+
+# Implications for the models
+
+The latent-class models use a subset of these participants (those with
+imaging); render with `-P sample:model` for the same figures in that
+subset. There, the memory offset in normal participants is +0.04 rather
+than -0.07 (MCI/impaired and dementia about -0.11), and recruitment changed
+less (dementia at entry 13-17% in every cohort); the executive function
+offset is as here (-0.14 to -0.20).
+
+In the latent-class models the offset makes UDS v3 visits look more
+impaired in executive function than UDS v1/v2 visits by the same people,
+and makes participants who enrolled under UDS v3 look more impaired than
+their trajectory class predicts. For memory, the change in the shape of the
+score distribution (a ceiling under UDS v1/v2) means a constant offset can
+only approximate the difference. The design `ns2-cur-age-uds` adds a UDS v3
+indicator for memory and executive function visits (one offset per
+outcome); `ns2-cur-age-udsk` lets the offset differ by class. The indicator
+also absorbs any calendar-time change around the switch, so it is a
+correction, not a pure estimate of the battery effect.

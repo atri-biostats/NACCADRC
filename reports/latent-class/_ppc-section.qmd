@@ -1,0 +1,95 @@
+# Predictive checks {#sec-ppc}
+
+Replicated data sets are simulated from the fitted model at its estimates
+(`mpjlcmm_ppc()` in `lcmm-clariti-model-comparison.qmd`) for the same
+participants, ages, covariates, and visit pattern. Each replicate draws, for
+every participant, a class from their APOE group's class probabilities,
+random effects for each outcome (intercept, plus age slope for hippocampal
+atrophy, memory, and executive function), and residual noise. Parameter
+uncertainty is not propagated (a parametric-bootstrap check, which at this
+sample size differs little from a posterior predictive check). Each check
+compares an observed statistic (points) with its distribution over 200
+replicated data sets (bars and boxes).
+
+```{r}
+#| label: ppc-run
+ppc <- mpjlcmm_ppc(fit, K, n_rep = 200)
+ppc_outcomes <- c("Hippocampal atrophy", "Amyloid PET", "Tau PET", "Memory", "Executive function")
+```
+
+```{r}
+#| label: fig-ppc-age
+#| fig-cap: "Distribution of each outcome by 5-year age bin: observed 10th, 50th, and 90th percentiles and mean (points; red if outside the interval) against their 95% predictive intervals (bars), on the severity quantile scale Q. Bins with fewer than 30 observations are omitted."
+#| fig-height: 9
+ppc_stats <- c(q10 = "10th percentile", q50 = "Median", meanQ = "Mean", q90 = "90th percentile")
+to_q <- function(d) d %>% mutate(across(c(q10, q50, q90), pnorm))
+rep_int <- ppc$by_age$replicated %>% to_q() %>%
+  pivot_longer(all_of(names(ppc_stats)), names_to = "stat") %>%
+  group_by(Outcome, bin, stat) %>%
+  summarise(lo = quantile(value, 0.025), hi = quantile(value, 0.975), .groups = "drop")
+obs_age <- ppc$by_age$observed %>% filter(n >= 30) %>% to_q() %>%
+  pivot_longer(all_of(names(ppc_stats)), names_to = "stat")
+inner_join(obs_age, rep_int, by = c("Outcome", "bin", "stat")) %>%
+  mutate(stat = factor(ppc_stats[stat], levels = ppc_stats),
+    Outcome = factor(Outcome, levels = ppc_outcomes),
+    age = as.numeric(sub("\\[(\\d+),.*", "\\1", bin)) + 2.5,
+    outside = value < lo | value > hi) %>%
+  ggplot(aes(age)) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 1.5, colour = "grey55") +
+  geom_point(aes(y = value, colour = outside), size = 1.6) +
+  facet_grid(Outcome ~ stat, labeller = labeller(Outcome = label_wrap_gen(12))) +
+  scale_colour_manual(values = c(`FALSE` = "black", `TRUE` = "#B24745"),
+    labels = c("within interval", "outside interval"), name = NULL) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = "Age (5-year bins)", y = "Severity quantile Q") +
+  theme_bw() + theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+```{r}
+#| label: fig-ppc-slopes
+#| fig-cap: "Within-person annualized change. For each participant with 2+ observations of an outcome spanning 1+ year, the OLS slope of Z on age is computed. Points: percentiles of these slopes across participants (not means), and the share of participants declining faster than 0.1 Z/year, each computed once from the observed data; black if within, red if outside, the 95% interval of the same statistic over the replicated data sets. Boxes: 50% and whiskers: 95% of the predictive distribution."
+#| fig-height: 4.2
+#| fig-width: 12
+slope_stats <- c(q10 = "10th pct", q25 = "25th pct", q50 = "Median", q75 = "75th pct", q90 = "90th pct",
+  fast = "Share > 0.1/yr")
+rep_s <- ppc$slopes$replicated %>% pivot_longer(all_of(names(slope_stats)), names_to = "stat") %>%
+  mutate(stat = factor(slope_stats[stat], levels = slope_stats), Outcome = factor(Outcome, levels = ppc_outcomes))
+obs_s <- ppc$slopes$observed %>% pivot_longer(all_of(names(slope_stats)), names_to = "stat") %>%
+  mutate(stat = factor(slope_stats[stat], levels = slope_stats), Outcome = factor(Outcome, levels = ppc_outcomes))
+# observed statistic outside the 95% interval of its replicated distribution?
+obs_s <- obs_s %>% left_join(rep_s %>% group_by(Outcome, stat) %>%
+    summarise(lo = quantile(value, 0.025), hi = quantile(value, 0.975), .groups = "drop"),
+  by = c("Outcome", "stat")) %>%
+  mutate(outside = factor(value < lo | value > hi, levels = c(FALSE, TRUE)))
+ggplot(rep_s, aes(Outcome, value)) +
+  stat_summary(fun.data = function(x) data.frame(ymin = quantile(x, .025), lower = quantile(x, .25),
+    middle = median(x), upper = quantile(x, .75), ymax = quantile(x, .975)),
+    geom = "boxplot", fill = "grey85", width = 0.6) +
+  geom_point(data = obs_s, aes(colour = outside), size = 2) +
+  facet_wrap(~ stat, nrow = 1, scales = "free_y") +
+  scale_colour_manual(values = c(`FALSE` = "black", `TRUE` = "#B24745"),
+    labels = c("within interval", "outside interval"), name = NULL, drop = FALSE) +
+  labs(x = NULL, y = "Z per year (share for the last panel)") +
+  theme_bw() + theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid.minor = element_blank(),
+    legend.position = "bottom")
+```
+
+```{r}
+#| label: tbl-ppc
+#| tbl-cap: "Predictive p-values, P(replicated statistic >= observed). Values near 0 or 1 flag misfit."
+ppp <- function(part, stats) {
+  o <- ppc[[part]]$observed; r <- ppc[[part]]$replicated
+  map_dfr(stats, function(st) inner_join(o %>% select(Outcome, obs = all_of(st)),
+      r %>% select(Outcome, draw, rep = all_of(st)), by = "Outcome") %>%
+    group_by(Outcome) %>% summarise(p = mean(rep >= obs), .groups = "drop") %>% mutate(stat = st))
+}
+bind_rows(
+  ppp("slopes", c("q10", "q50", "q90", "fast")) %>%
+    mutate(stat = paste("Change:", recode(stat, q10 = "10th pct", q50 = "median", q90 = "90th pct", fast = "share > 0.1/yr"))),
+  ppp("level", c("q10", "q50", "q90")) %>%
+    mutate(stat = paste("Participant mean level:", recode(stat, q10 = "10th pct", q50 = "median", q90 = "90th pct")))) %>%
+  pivot_wider(names_from = Outcome, values_from = p) %>%
+  select(Statistic = stat, any_of(ppc_outcomes)) %>%
+  kable(digits = 2)
+```
+

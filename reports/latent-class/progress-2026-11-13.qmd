@@ -1,0 +1,685 @@
+---
+title: "NACC latent-class models: progress since Nov 6"
+subtitle: "Joint latent-class mixed models (lcmm::mpjlcmm, K = 3) for hippocampal atrophy, amyloid PET, tau PET, memory and executive function"
+date: 2026-11-12
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Code"
+    fig-width: 10
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+<!--
+Source for the 2026-11-13 collaborator meeting summary. Reads saved fits
+(designs/fits/) and the out-of-sample cache written by
+designs/check-last-visit.R (designs/ppc/last-visit_K3.RDS); no models are
+fit here. To switch the report to another final design, change `best` in
+the setup chunk and rerun designs/check-last-visit.R with it last.
+-->
+
+```{r}
+#| label: setup
+#| code-summary: "Setup: shared code from lcmm-clariti-model-comparison.qmd"
+main_r <- tempfile(fileext = ".R")
+invisible(knitr::purl("lcmm-clariti-model-comparison.qmd", output = main_r, quiet = TRUE))
+main_code <- readLines(main_r)
+eval(parse(text = main_code[seq_len(grep("stage1-fit", main_code)[1] - 1)]))
+source(file.path("designs", "design-helpers.R"))
+source(file.path("designs", "ppc-design.R"))
+wide_qz <- add_membership_columns(wide_qz) %>% add_uds_column(ddl_qz)
+suppressMessages(library(lcmm))
+K <- 3
+best <- "ns2-cur-age-udsc-nwg-bm-te2-teh"
+fig_dir <- "meeting-2026-11-13"   # PNG copies of the figures, for the shared doc
+
+outcome_levels <- c("Hippocampal atrophy", "Amyloid PET", "Tau PET", "Memory", "Executive function")
+class_labels <- c("1: Healthy aging", "2: Early onset", "3: Late onset")
+class_colors <- setNames(c("#374E55", "#B24745", "#DF8F44"), class_labels)
+th <- theme_bw(base_size = 13) + theme(panel.grid.minor = element_blank(),
+  strip.background = element_rect(fill = "grey95"), legend.position = "bottom")
+fmt <- function(x, d = 1) formatC(x, format = "f", digits = d, big.mark = ",")
+
+# fits, in the order of the design path; unconverged seeded runs marked †
+path_designs <- tribble(
+  ~design,                         ~change,
+  "ns2-cur-apoe",                  "Last Friday's model: 2-df spline in age, random intercept + age slope, membership on APOE",
+  "ns2-cur-agelin",                "+ linear entry age in membership",
+  "ns2-cur-age",                   "+ spline of entry age in membership",
+  "ns2-cur-age-uds",               "+ UDS v3 offset, common to classes",
+  "ns2-cur-age-udsk",              "UDS v3 offset by class",
+  "ns2-cur-age-udsc-nwg",          "UDS v3 step + v3-entry cohort term; random-effect variance by class",
+  "ns2-cur-age-udsc-nwg-bm",       "+ Brownian-motion residual in time since entry",
+  "ns2-int-age-udsc-nwg-bm",       "random intercepts only",
+  "ns3-cur-age-udsc-nwg-bm",       "3-df age spline",
+  "ns2-cur-age-udsc-nwg-bm-te",    "+ linear time since entry by class (memory, executive)",
+  "ns2-cur-age-udsc-nwg-bm-te2",   "time since entry as a 2-df spline",
+  "ns2-cur-age-udsc-nwg-bm-te2-teh", "+ linear time since entry by class (hippocampus)")
+fit_file <- function(id) {
+  p <- design_fit_path(id, K)
+  if (file.exists(p)) p else sub("\\.RDS$", "_unconverged.RDS", design_fit_path(id, K, "seeded"))
+}
+path_designs <- path_designs %>% mutate(path = map_chr(design, fit_file)) %>% filter(file.exists(path))
+fits <- set_names(map(path_designs$path, readRDS), path_designs$design)
+f <- fits[[best]]
+d <- parse_design(best)
+```
+
+The current best K = 3 model, ``r best``, cuts BIC from `r fmt(-2 * fits[["ns2-cur-apoe"]]$loglik + length(fits[["ns2-cur-apoe"]]$best) * log(f$ns))` (last Friday's model) to `r fmt(-2 * f$loglik + length(f$best) * log(f$ns))`. The biggest single gain this week came from separating two clocks for cognition: age, and years since the participant entered the study.
+
+# Design path
+
+Each row changes one part of the row it builds on and starts from that fit's estimates, so class *k* keeps its meaning. The held-out score is the summed log predictive density of each participant's last observation of each outcome, relative to the current best (computed for the designs in the out-of-sample cache only).
+
+```{r}
+#| label: tbl-path
+#| tbl-cap: "K = 3 designs fit since Nov 6. †: stopped at 200 iterations without converging."
+lv <- readRDS(file.path("designs", "ppc", "last-visit_K3.RDS"))
+stopifnot("rerun designs/check-last-visit.R including the best design" = best %in% lv$design)
+held <- lv %>% select(design, Outcome, id, lpd) %>%
+  left_join(lv %>% filter(design == best) %>% select(Outcome, id, lpd_best = lpd), by = c("Outcome", "id")) %>%
+  group_by(design) %>%
+  summarise(score = sum(lpd - lpd_best), se = sqrt(n()) * sd(lpd - lpd_best), .groups = "drop") %>%
+  mutate(design = as.character(design))
+path_designs %>%
+  mutate(fit = fits,
+    converged = map_lgl(fit, ~ .x$conv == 1),
+    npar = map_int(fit, ~ length(.x$best)),
+    loglik = map_dbl(fit, "loglik"),
+    BIC = -2 * loglik + npar * log(f$ns),
+    sizes = map_chr(fit, ~ paste(table(.x$pprob$class), collapse = " / "))) %>%
+  left_join(held, by = "design") %>%
+  transmute(Design = paste0(design, if_else(converged, "", " †")), `What changed` = change,
+    Parameters = npar, `Log-likelihood` = fmt(loglik), BIC = fmt(BIC),
+    `Held-out score vs best (SE)` = if_else(is.na(score), "", sprintf("%+.0f (%.0f)", score, se)),
+    `Class sizes` = sizes) %>%
+  knitr::kable()
+```
+
+The UDS rows from Nov 10 coded the v3 battery by visit date; later rows use the form version (FORMVER). They differ on 144 of 73,196 cognitive visits. Also fit at the start of the week and dropped: linear age trajectories, random intercepts only without serial correlation, and an APOE × entry-age interaction in membership. The 3-df age spline stopped because class 2's hippocampus and amyloid spline terms were running away where scans are sparse.
+
+# What each step fixed
+
+```{r}
+#| label: key-params
+blocks <- split_best(f)$blocks
+V <- VarCov(f)
+nm <- names(f$best)
+se_of <- function(j, par) {
+  blk <- cumsum(c(0, head(nm == "stderr", -1))); blk <- blk - blk[f$Nprm[1] + 1] + 1
+  sqrt(V[which(blk == j & nm == par), which(blk == j & nm == par)])
+}
+uds_exe <- blocks[[5]][["uds3"]]; uds_mem <- blocks[[4]][["uds3"]]
+```
+
+- **Entry age in class membership.** Class probabilities depend on age at the first visit as well as APOE; class 2 is rare among people entering after their mid-70s.
+- **UDS v3 battery.** Executive function scores `r fmt(uds_exe, 2)` SD worse within a person after the switch to v3 forms (SE `r fmt(se_of(5, "uds3"), 2)`); memory scores `r fmt(-uds_mem, 2)` SD better. A separate term for people who entered on v3 forms (executive `r sprintf("%+.2f", blocks[[5]][["v3entry"]])`, memory `r sprintf("%+.2f", blocks[[4]][["v3entry"]])`) keeps recruitment differences out of that step.
+- **Serially correlated residuals.** A Brownian motion in years since entry lets deviations from the class curve persist and accumulate between visits. The individual age slopes shrank to near zero but are still worth keeping (dropping them cost 76 log-likelihood units and some long-gap accuracy).
+- **Time since entry for cognition.** Before this, class 2's last memory and executive scores were 0.7–0.85 predictive SDs worse than predicted, even at short gaps: within a person, decline was faster than the class's age curve implied. Retest practice gains now sit mostly in class 1's early time-since-entry curve (the one-visit retest step for memory is now `r fmt(blocks[[4]][["retest4"]], 2)` SD).
+- **Time since entry for hippocampal atrophy.** Moving to time since entry for cognition reshuffled classes and left class 3's last hippocampal scans worse than predicted. A linear time-since-entry term by class fixes it: atrophy runs `r sprintf("%+.2f", f$best[["t_entry class2"]])` and `r sprintf("%+.2f", f$best[["t_entry class3"]])` Z per year in classes 2 and 3 beyond the age curve, and `r sprintf("%+.3f", f$best[["t_entry class1"]])` in class 1.
+- **Not adopted:** a 3-df age spline, intercept-only random effects with serial correlation, and class-specific Brownian-motion variance (lcmm cannot fit it, and it would widen intervals without fixing the bias).
+
+# The three classes
+
+```{r}
+#| label: tbl-classes
+#| tbl-cap: "Classes of the current best fit (modal posterior class)."
+first_visit <- ddl %>% group_by(id) %>% slice_min(age, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  select(id, age0 = age, Dx)
+person <- wide_qz %>% distinct(id, SEX, EDUC, APOE_group)
+cls <- f$pprob %>% select(id, class) %>% left_join(first_visit, by = "id") %>% left_join(person, by = "id")
+followup <- wide_qz %>% filter(!is.na(Z4)) %>% group_by(id) %>% summarise(fu = max(t_entry))
+class_desc <- cls %>% left_join(followup, by = "id") %>% group_by(class) %>%
+  summarise(n = n(), median_age0 = median(age0), age0_lo = quantile(age0, 0.05), age0_hi = quantile(age0, 0.95),
+    dementia = mean(Dx == "Dementia"), e4 = mean(APOE_group %in% c("e4 heterozygote", "e4e4")),
+    female = mean(SEX == "Female"), educ = mean(EDUC),
+    fu_median = median(fu, na.rm = TRUE), fu_p90 = quantile(fu, 0.9, na.rm = TRUE))
+class_desc %>%
+  transmute(Class = class_labels[class], Participants = fmt(n, 0),
+    `Median entry age (5th–95th pct)` = sprintf("%.1f (%.1f–%.1f)", median_age0, age0_lo, age0_hi),
+    `Dementia at entry` = sprintf("%.0f%%", 100 * dementia), `APOE e4 carriers` = sprintf("%.0f%%", 100 * e4),
+    `Median follow-up, cognition (90th pct)` = sprintf("%.1f y (%.1f)", fu_median, fu_p90)) %>%
+  knitr::kable()
+```
+
+Mean posterior probability of the assigned class is `r fmt(mean(apply(f$pprob[, -(1:2)], 1, max)), 2)`. Class 2 is now defined mostly by fast decline after entry rather than by its age curve, and its short follow-up limits what the model can say about it beyond about 5 years.
+
+# Trends with two time variables
+
+For outcomes with a time-since-entry term, each class's mean is an age curve plus a curve in years since entry. The age curve compares people who enter at different ages; the time-since-entry curve is how a person in that class changes afterwards. Because age = entry age + years since entry, the two are separated by the spread of entry ages within each class; entry age has no trajectory term of its own.
+
+```{r}
+#| label: trajectories
+# Expected paths for people entering at 60-85 (within the class's 5th-95th
+# percentile of entry age, +-2.5 y), to the class's 90th percentile of
+# follow-up (at least 4 y), at class mean sex and education, retest = 0,
+# UDS v1/v2 battery (uds3 = v3entry = 0)
+te_cols <- function(tt, t) {   # time-since-entry design columns for terms tt at times t
+  cols <- list(t_entry = t)
+  if (any(grepl("^te_ns_", tt))) {
+    b <- matrix(as.numeric(predict(te_basis, t)), ncol = 2)
+    cols$te_ns_1 <- b[, 1]; cols$te_ns_2 <- b[, 2]
+  }
+  do.call(cbind, cols[tt])
+}
+terms <- c("intercept", shape_terms(d$shape))
+class_level <- function(p, k, age) {
+  cd <- class_desc[k, ]
+  drop(cbind(1, shape_basis(d$shape, age - age_center)) %*% p[paste0(terms, " class", k)]) +
+    p[["SEXFemale"]] * cd$female + p[["EDUC"]] * cd$educ
+}
+time_terms <- function(p) intersect(c("t_entry", "te_ns_1", "te_ns_2"), sub(" class1$", "", names(p)))
+entry_ages <- seq(60, 85, by = 5)
+fans <- map_dfr(1:5, function(j) map_dfr(1:3, function(k) {
+  cd <- class_desc[k, ]; p <- blocks[[j]]; tt <- time_terms(p)
+  a0 <- entry_ages[entry_ages >= cd$age0_lo - 2.5 & entry_ages <= cd$age0_hi + 2.5]
+  g <- expand_grid(age0 = a0, t = seq(0, max(4, ceiling(cd$fu_p90)), by = 0.25)) %>% mutate(age = age0 + t)
+  h <- if (length(tt)) drop(te_cols(tt, g$t) %*% p[paste0(tt, " class", k)]) else 0
+  g %>% mutate(Z = class_level(p, k, g$age) + h, outcome = j, k = k)
+}))
+entry_curves <- map_dfr(1:5, function(j) map_dfr(1:3, function(k) {
+  cd <- class_desc[k, ]; a <- seq(cd$age0_lo, cd$age0_hi, length.out = 60)
+  z <- class_level(blocks[[j]], k, a)
+  tibble(outcome = j, k = k, age = a, Z = z)
+}))
+# all observations by modal class (trends, population-averaged curves); observed
+# trajectories: up to 60 participants per class and outcome with 2+ observations
+set.seed(20261113)
+observed_all <- wide_qz %>% select(id, age, all_of(paste0("Z", 1:5))) %>%
+  pivot_longer(-c(id, age), names_to = "y", values_to = "Z") %>% filter(!is.na(Z)) %>%
+  mutate(outcome = as.integer(sub("Z", "", y))) %>%
+  left_join(f$pprob %>% select(id, k = class), by = "id")
+observed <- observed_all %>% group_by(outcome, k, id) %>% filter(n() >= 2) %>% ungroup()
+shown <- observed %>% distinct(outcome, k, id) %>% group_by(outcome, k) %>% slice_sample(n = 60) %>% ungroup()
+observed <- observed %>% semi_join(shown, by = c("outcome", "k", "id"))
+lab <- function(x) {
+  x <- x %>% mutate(Outcome = factor(outcome_levels[outcome], outcome_levels), Class = factor(class_labels[k], class_labels))
+  if ("Z" %in% names(x)) x$Q <- pnorm(x$Z)   # severity quantile
+  x
+}
+blues <- setNames(c("#86b6ef", "#5598e7", "#2a78d6", "#1c5cab", "#104281", "#0d366b"), entry_ages)
+```
+
+```{r}
+#| label: fig-fans
+#| fig-cap: "Entry-age fans for all outcomes. Gray lines: observed trajectories of up to 60 participants per panel with 2+ observations (modal class; observed values include practice and UDS-version effects). Thick gray: each class's age curve at the first visit. Blue: expected paths for people entering at 60–85 (darker = older), to the class's 90th percentile of cognitive follow-up. Outcomes without a time-since-entry term follow their age curve. Severity quantile scale (higher = worse)."
+#| fig-height: 13
+p_fans <- ggplot() +
+  geom_line(data = lab(observed), aes(age, Q, group = id), colour = "grey70", linewidth = 0.3, alpha = 0.7) +
+  geom_line(data = lab(entry_curves), aes(age, Q), colour = "grey45", linewidth = 2, alpha = 0.6) +
+  geom_line(data = lab(fans), aes(age, Q, colour = factor(age0), group = age0), linewidth = 1) +
+  geom_point(data = lab(fans) %>% filter(t == 0), aes(age, Q, colour = factor(age0)), size = 2.2) +
+  facet_grid(Outcome ~ Class, labeller = labeller(Outcome = label_wrap_gen(12))) +
+  scale_colour_manual(values = blues, name = "Age at entry") +
+  coord_cartesian(ylim = c(0, 1), xlim = c(50, 100)) +
+  labs(x = "Age", y = "Severity quantile (higher = worse)") + th +
+  guides(colour = guide_legend(nrow = 1, override.aes = list(linewidth = 1.2)))
+ggsave(file.path(fig_dir, "fig1-fans-all-outcomes.png"), p_fans, width = 10, height = 13, dpi = 200)
+p_fans
+```
+
+```{r}
+#| label: fig-observed
+#| fig-cap: "Observed trends by class: a smooth of each outcome's observations over age (all observations, by modal class; GAM, 5th–95th percentile of age). Bands: 95% confidence intervals of the smooth, treating observations as independent (too narrow, since a participant's visits are correlated). These are model-free and mix between- and within-person differences. Observed values include practice and UDS-version effects. Severity quantile scale (higher = worse)."
+#| fig-height: 5
+outcome_colors <- setNames(c("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#D55E00"), outcome_levels)
+outcome_short <- setNames(c("Hippocampus", "Amyloid", "Tau", "Memory", "Executive"), outcome_levels)
+trends <- lab(observed_all) %>% group_by(Outcome, Class) %>% group_modify(function(x, key) {
+  a <- seq(quantile(x$age, 0.05), quantile(x$age, 0.95), length.out = 80)
+  m <- mgcv::gam(Q ~ s(age, k = 5), data = x)
+  pr <- predict(m, tibble(age = a), se.fit = TRUE)
+  tibble(age = a, Q = drop(pr$fit), lo = drop(pr$fit - 1.96 * pr$se.fit), hi = drop(pr$fit + 1.96 * pr$se.fit))
+}) %>% ungroup()
+# one panel per class, a colored curve per outcome labelled at its right end;
+# dashed: optional comparison curves (same columns)
+# free_x: each class on its own age range, labels placed relative to it.
+# ribbon / ends_from: where the bands and the end-of-curve labels come from
+# (default: curves).
+class_panels <- function(curves, dashed = NULL, points = NULL, free_x = FALSE,
+                         ribbon = curves, ends_from = curves) {
+  span <- ends_from %>% group_by(Class) %>% summarise(a0 = min(age), a1 = max(age), .groups = "drop")
+  ends <- ends_from %>% group_by(Outcome, Class) %>% slice_max(age, n = 1) %>% ungroup() %>%
+    left_join(span, by = "Class") %>% group_by(Class) %>%
+    mutate(age_lab = if (free_x) a1 + 0.04 * (a1 - a0) else max(age) + 2) %>% arrange(Q, .by_group = TRUE) %>%
+    mutate(Q_lab = { q <- Q; for (i in seq_along(q)[-1]) q[i] <- max(q[i], q[i - 1] + 0.06); q - max(0, max(q) - 0.98) }) %>%
+    ungroup()   # labels in a column right of the curves, at least 0.06 apart
+  ggplot() +
+    { if (all(c("lo", "hi") %in% names(ribbon))) geom_ribbon(data = ribbon, aes(age, ymin = lo, ymax = hi, fill = Outcome), alpha = 0.2) } +
+    { if (!is.null(dashed)) geom_line(data = dashed, aes(age, Q, colour = Outcome), linewidth = 0.8, linetype = "22") } +
+    geom_line(data = curves, aes(age, Q, colour = Outcome), linewidth = 1.4) +
+    { if (!is.null(points)) geom_point(data = points, aes(age, Q, colour = Outcome), size = 2.6) } +
+    geom_text(data = ends, aes(age_lab, Q_lab, label = outcome_short[as.character(Outcome)], colour = Outcome),
+      hjust = 0, size = 4.2, fontface = "bold", show.legend = FALSE) +
+    { if (free_x) geom_blank(data = span, aes(x = a1 + 0.5 * (a1 - a0), y = 0.5)) } +
+    facet_wrap(~ Class, nrow = 1, scales = if (free_x) "free_x" else "fixed") +
+    scale_colour_manual(values = outcome_colors, name = NULL) +
+    scale_fill_manual(values = outcome_colors, guide = "none") +
+    { if (free_x) coord_cartesian(ylim = c(0, 1)) else coord_cartesian(ylim = c(0, 1), xlim = c(50, 109)) } +
+    labs(x = "Age", y = "Severity quantile (higher = worse)") + th +
+    guides(colour = guide_legend(nrow = 1, override.aes = list(linewidth = 1.6)))
+}
+p_observed <- class_panels(trends, dashed = NULL)
+ggsave(file.path(fig_dir, "fig-observed-by-class.png"), p_observed, width = 12, height = 5, dpi = 200)
+p_observed
+```
+
+```{r}
+#| label: change
+#| code-summary: "Change since entry with 95% confidence bands"
+tg <- seq(0, 12, by = 0.25)
+blk_of <- cumsum(c(0, head(nm == "stderr", -1))); blk_of <- blk_of - blk_of[f$Nprm[1] + 1] + 1
+change <- map_dfr(1:5, function(j) {
+  tt <- time_terms(blocks[[j]])
+  if (!length(tt)) return(NULL)
+  X <- te_cols(tt, tg)
+  map_dfr(1:3, function(k) {
+    i <- match(paste0(tt, " class", k), nm[blk_of == j]) + min(which(blk_of == j)) - 1
+    est <- drop(X %*% f$best[i]); se <- sqrt(diag(X %*% V[i, i, drop = FALSE] %*% t(X)))
+    tibble(outcome = j, k = k, t = tg, est = est, se = se)
+  })
+})
+change_at <- function(j, k, t) change %>% filter(outcome == j, k == !!k, abs(t - !!t) < 1e-8)
+```
+
+The two clocks tell different stories. In healthy aging (class 1), people who enter older score worse, but each person's own path rises much more slowly, after an early dip from practice gains. In classes 2 and 3, people decline much faster after entry than the age curve implies, which is the bias the age-only models had. Memory changes by `r sprintf("%+.2f", change_at(4, 2, 4)$est)` SD over 4 years in class 2 (SE `r fmt(change_at(4, 2, 4)$se, 2)`), `r sprintf("%+.2f", change_at(4, 3, 7)$est)` over 7 years in class 3 (SE `r fmt(change_at(4, 3, 7)$se, 2)`), and `r sprintf("%+.2f", change_at(4, 1, 7)$est)` over the first 7 years in class 1.
+
+```{r}
+#| label: fig-change
+#| fig-cap: "The time-since-entry curves alone (Z units), with 95% confidence bands, to each class's 90th percentile of follow-up (at least 4 years)."
+#| fig-height: 4.8
+ch <- change %>% left_join(class_desc %>% select(k = class, fu_p90), by = "k") %>%
+  filter(t <= pmax(fu_p90, 4)) %>% lab()
+ends <- ch %>% group_by(Outcome, Class) %>% slice_max(t, n = 1)
+p_change <- ggplot(ch, aes(t, est, colour = Class, fill = Class)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_ribbon(aes(ymin = est - 1.96 * se, ymax = est + 1.96 * se), alpha = 0.18, colour = NA) +
+  geom_line(linewidth = 1.2) +
+  geom_text(data = ends, aes(label = sub("^\\d: ", "", Class)), hjust = 0, nudge_x = 0.2, size = 4, show.legend = FALSE) +
+  facet_wrap(~ Outcome) + scale_colour_manual(values = class_colors) + scale_fill_manual(values = class_colors) +
+  scale_x_continuous(breaks = seq(0, 12, 2), expand = expansion(mult = c(0.02, 0.6))) +
+  labs(x = "Years since entry", y = "Change from entry-age curve (Z, higher = worse)", colour = NULL, fill = NULL) + th
+ggsave(file.path(fig_dir, "fig2-change-since-entry.png"), p_change, width = 10, height = 4.8, dpi = 200)
+p_change
+```
+
+Ways to show trends with two clocks:
+
+| Display | What it shows | Use for | Drawback |
+|---|---|---|---|
+| Entry-age fans (@fig-fans) | Expected path for people entering at 60, 65, … 85, drawn over the class's age curve | Main figure: both clocks at once | Busy with many classes; draw only within observed follow-up |
+| Two-curve decomposition (@fig-change) | The model's two curves directly, with confidence bands | Estimates, methods, comparing classes | Reader has to add the curves mentally |
+| Typical participant (@fig-typical) | One path per class from its median entry age | Talks and abstracts | Hides entry-age differences |
+| Lexis surface (@fig-lexis) | Expected severity over age × years since entry, shaded only where there are data | Supplement; shows where the data support the model | Hard to read exact values |
+| Population-averaged age curve (@fig-popavg) | Paths averaged over the class's mix of entry ages and follow-up at each age | Continuity with earlier age-only figures | Depends on who was followed when; descriptive only |
+
+```{r}
+#| label: fig-typical
+#| fig-cap: "Typical participant: the expected path for a participant entering at the class's median entry age, for 8 years (13 in class 1), with 95% confidence bands (delta method, class held fixed). Solid: within the class's 90th percentile of cognitive follow-up; dashed: beyond it (extrapolated, mostly for class 2, whose 90th percentile is 4 years). Each panel has its own age axis. Dots: entry. Class mean sex and education; first-assessment practice level; UDS v1/v2 battery. Imaging outcomes without a time-since-entry term follow their age curve."
+#| fig-height: 5
+# expected Z for outcome j, class kk at (age, t) as a linear combination X b of
+# the parameters (indices i into f$best), for delta-method standard errors
+z_lin <- function(j, kk, age, t) {
+  p <- blocks[[j]]; tt <- time_terms(p); cd <- class_desc[kk, ]
+  X <- cbind(1, shape_basis(d$shape, age - age_center), cd$female, cd$educ, if (length(tt)) te_cols(tt, t))
+  idx <- which(blk_of == j & seq_along(nm) > f$Nprm[1])   # block j, not membership
+  i <- idx[match(c(paste0(terms, " class", kk), "SEXFemale", "EDUC", if (length(tt)) paste0(tt, " class", kk)), nm[idx])]
+  stopifnot(!anyNA(i))
+  list(X = X, i = i, est = drop(X %*% f$best[i]))
+}
+typical <- map_dfr(1:3, function(kk) {
+  cd <- class_desc[kk, ]
+  tg <- seq(0, max(8, ceiling(cd$fu_p90)), by = 0.25)
+  map_dfr(1:5, function(j) {
+    zl <- z_lin(j, kk, cd$median_age0 + tg, tg)
+    se <- sqrt(rowSums((zl$X %*% V[zl$i, zl$i]) * zl$X))
+    tibble(outcome = j, k = kk, t = tg, age = cd$median_age0 + tg, Z = zl$est,
+      lo = pnorm(zl$est - 1.96 * se), hi = pnorm(zl$est + 1.96 * se))
+  })
+}) %>% lab()
+# solid within the class's 90th percentile of cognitive follow-up, dashed beyond
+typical <- typical %>% left_join(class_desc %>% select(k = class, fu_p90), by = "k")
+p_typical <- class_panels(typical %>% filter(t <= fu_p90 + 0.125), dashed = typical %>% filter(t >= fu_p90 - 0.125),
+  points = typical %>% filter(t == 0), free_x = TRUE, ribbon = typical, ends_from = typical)
+ggsave(file.path(fig_dir, "fig-typical-participant.png"), p_typical, width = 12, height = 5, dpi = 200)
+p_typical
+```
+
+```{r}
+#| label: fig-popavg
+#| fig-cap: "Population-averaged age curves (solid): the model's expected value at every observed visit (each participant's own entry age and years since entry; class mean sex and education, first-assessment practice level, UDS v1/v2), averaged in 3-year age bins with 10+ visits within each class (all observations, by modal class; 5th–95th percentile of age), with 95% confidence bands (delta method, class held fixed). Dashed: the observed trends of the per-class trend figure. Where the two agree the model reproduces the class average; the gap includes practice and UDS-version effects, which the expected values leave out."
+#| fig-height: 5
+visits <- wide_qz %>% select(id, age, t_entry, all_of(paste0("Z", 1:5))) %>%
+  pivot_longer(starts_with("Z"), names_to = "y", values_to = "Zobs") %>% filter(!is.na(Zobs)) %>%
+  mutate(outcome = as.integer(sub("Z", "", y))) %>%
+  semi_join(observed_all, by = c("id", "outcome")) %>%
+  left_join(f$pprob %>% select(id, k = class), by = "id")
+visits$Z <- NA_real_
+for (j in 1:5) for (kk in 1:3) {
+  r <- which(visits$outcome == j & visits$k == kk); p <- blocks[[j]]; tt <- time_terms(p)
+  h <- if (length(tt)) drop(te_cols(tt, visits$t_entry[r]) %*% p[paste0(tt, " class", kk)]) else 0
+  visits$Z[r] <- class_level(p, kk, visits$age[r]) + h
+}
+smooth_by_class <- function(x) x %>% group_by(Outcome, Class) %>% group_modify(function(x, key) {
+  a <- seq(quantile(x$age, 0.05), quantile(x$age, 0.95), length.out = 80)
+  m <- mgcv::gam(Q ~ s(age, k = 5), data = x)
+  tibble(age = a, Q = drop(predict(m, tibble(age = a))))
+}) %>% ungroup()
+# expected Q averaged over the visits in 3-year age bins (10+ visits, within
+# the 5th-95th percentile of age, as the observed trends); its
+# gradient is the average of phi(Z) x over the bin, for a delta-method SE
+popavg <- map_dfr(1:5, function(j) map_dfr(1:3, function(kk) {
+  v <- visits %>% filter(outcome == j, k == kk) %>%
+    filter(age >= quantile(age, 0.05), age <= quantile(age, 0.95)) %>% mutate(bin = floor(age / 3) * 3 + 1.5)
+  zl <- z_lin(j, kk, v$age, v$t_entry)
+  G <- rowsum(dnorm(zl$est) * zl$X, v$bin) / as.vector(table(v$bin))
+  tibble(age = as.numeric(rownames(G)), n = as.vector(table(v$bin)),
+    Q = as.vector(tapply(pnorm(zl$est), v$bin, mean)),
+    se = sqrt(rowSums((G %*% V[zl$i, zl$i]) * G)), outcome = j, k = kk) %>%
+    filter(n >= 10) %>% mutate(lo = Q - 1.96 * se, hi = Q + 1.96 * se)
+})) %>% lab()
+p_popavg <- class_panels(popavg, dashed = trends)
+ggsave(file.path(fig_dir, "fig-population-averaged.png"), p_popavg, width = 12, height = 5, dpi = 200)
+p_popavg
+```
+
+```{r}
+#| label: fig-lexis
+#| out-width: "100%"
+#| fig-cap: "Lexis surfaces: expected severity quantile over age (x) and years since entry (y), shaded only in cells (2.5 years of age × 1 year since entry) holding at least 5 observations of that outcome in that class. Each participant moves along a 45° line from their entry age. Contours at 0.25, 0.5 and 0.75. Class mean sex and education; first-assessment practice level; UDS v1/v2. In the HTML report, hover for values."
+#| fig-height: 12
+cells <- visits %>% mutate(ab = floor(age / 2.5), tb = floor(t_entry)) %>% count(outcome, k, ab, tb) %>% filter(n >= 5)
+lexis <- map_dfr(1:5, function(j) map_dfr(1:3, function(kk) {
+  p <- blocks[[j]]; tt <- time_terms(p)
+  g <- expand_grid(age = seq(50, 100, by = 0.5), t = seq(0, 14, by = 0.25)) %>% filter(age - t >= 45)
+  h <- if (length(tt)) drop(te_cols(tt, g$t) %*% p[paste0(tt, " class", kk)]) else 0
+  g %>% mutate(outcome = j, k = kk, Z = class_level(p, kk, g$age) + h, ab = floor(age / 2.5), tb = floor(t))
+})) %>% semi_join(cells, by = c("outcome", "k", "ab", "tb")) %>% lab()
+p_lexis <- ggplot(lexis, aes(age, t)) +
+  geom_raster(aes(fill = Q, text = sprintf("Age %.1f, %.2f y since entry\nentry age %.1f\nQ = %.2f", age, t, age - t, Q))) +
+  geom_contour(aes(z = Q), breaks = c(0.25, 0.5, 0.75), colour = "grey15", linewidth = 0.35) +
+  facet_grid(Outcome ~ Class, labeller = labeller(Outcome = label_wrap_gen(12))) +
+  scale_fill_gradient(low = "#e7f1fb", high = "#0d366b", limits = c(0, 1), name = "Severity\nquantile") +
+  coord_cartesian(xlim = c(50, 100), ylim = c(0, 14), expand = FALSE) +
+  scale_x_continuous(breaks = seq(60, 90, by = 10)) +
+  labs(x = "Age", y = "Years since entry") + th + theme(legend.position = "right")
+ggsave(file.path(fig_dir, "fig-lexis.png"), p_lexis, width = 10, height = 12, dpi = 200)
+if (knitr::is_html_output()) plotly::ggplotly(p_lexis, tooltip = "text", height = 1100) else p_lexis
+```
+
+The time-since-entry curve is not a pure disease effect: it also contains practice gains and any change in who stays in the study, and the age curve contains recruitment differences by age.
+
+# Out-of-sample check
+
+Each participant's last observation of each outcome was predicted from their earlier data, with class probabilities also from the earlier data only (`designs/check-last-visit.R`). The table gives the mean standardized prediction error by class (0 is unbiased; positive = worse than predicted).
+
+```{r}
+#| label: tbl-calibration
+#| tbl-cap: "Mean standardized error of the held-out last value, by class from the earlier data. Class 1 is within ±0.1 on these outcomes in every design."
+lv %>% filter(Outcome %in% c("Memory", "Executive function", "Hippocampal atrophy"), class_rest %in% 2:3) %>%
+  group_by(design, Outcome, class_rest) %>% summarise(m = mean(z), .groups = "drop") %>%
+  mutate(col = paste0(Outcome, ", class ", class_rest), m = sprintf("%+.2f", m)) %>%
+  select(design, col, m) %>% pivot_wider(names_from = col, values_from = m) %>%
+  select(Design = design, starts_with("Memory"), starts_with("Executive"), `Hippocampal atrophy, class 3`) %>%
+  knitr::kable()
+```
+
+```{r}
+#| label: tbl-coverage
+#| tbl-cap: "Current best design: 90% prediction-interval coverage and mean standardized error of the held-out last value, all classes."
+lv %>% filter(design == best) %>% group_by(Outcome) %>%
+  summarise(`Held-out values` = n(), `90% coverage` = sprintf("%.0f%%", 100 * mean(abs(pit - 0.5) < 0.45)),
+    `Mean error` = sprintf("%+.2f", mean(z))) %>% knitr::kable()
+```
+
+The final design fixed one problem the earlier designs had:
+
+- **Hippocampus, class 3** got worse when classes were reshuffled around cognitive decline, because imaging had no time-since-entry term. The final design adds one and removes the bias.
+
+Two problems remain:
+
+- **Early dropouts.** The leftover bias in classes 2 and 3 sits almost entirely in people whose last visit came within about 7 years of entry: people who leave early were doing worse at their last visit than the model expects. That is a missing-not-at-random signal for the dropout sensitivity analysis.
+- **PET.** Last amyloid and tau scans run higher than predicted in every design and class, though interval coverage is fine. Worth a look at scanner, tracer or processing changes over time.
+
+# Predictive checks
+
+For last Friday's model and the current best, 200 data sets were simulated at the fitted estimates (`designs/ppc-design.R`) for the same participants, ages, covariates and visit pattern: a class for each participant, then random effects, Brownian motion (current best only) and residual noise. Parameter uncertainty is not propagated. Drawing the class from membership probabilities alone ignores the link between class and follow-up (fast decliners leave early), so a simulated fast decliner can get a long follow-up and a steep slope; the plots draw each participant's class from their posterior class probabilities instead. An observed statistic is flagged when it falls outside the central 95% of its replicated values. Bins with fewer than 30 participants or observations are omitted.
+
+```{r}
+#| label: ppc
+ppc_designs <- c(`Last Friday (ns2-cur-apoe)` = "ns2-cur-apoe", `Current best` = best)
+# class drawn from membership probabilities ("prior", cached by design_ppc_cached())
+# or from each participant's posterior class probabilities ("posterior";
+# designs/ppc/<design>_K3_postclass.RDS, from design_ppc(class_from = "posterior"))
+ppc_post_file <- function(id) file.path("designs", "ppc", paste0(id, "_K", K, "_postclass.RDS"))
+ppc_post <- function(id) {
+  if (!file.exists(ppc_post_file(id)))
+    saveRDS(design_ppc(readRDS(fit_file(id)), parse_design(id), K, class_from = "posterior"), ppc_post_file(id))
+  readRDS(ppc_post_file(id))
+}
+ppc_res <- map(ppc_designs, ppc_post)
+ppc_res_prior <- map(ppc_designs, ~ design_ppc_cached(.x, K, fit_file(.x)))
+# observed vs 95% predictive interval for every statistic of one part
+ppc_compare <- function(res, part, stats, min_n = 30) {
+  obs <- res[[part]]$observed; rep <- res[[part]]$replicated
+  if ("n" %in% names(obs)) obs <- obs %>% filter(n >= min_n)
+  keys <- intersect(c("Outcome", "bin"), names(obs))
+  inner_join(obs %>% select(all_of(keys), all_of(stats)) %>% pivot_longer(all_of(stats), names_to = "stat", values_to = "obs"),
+    rep %>% select(all_of(keys), draw, all_of(stats)) %>% pivot_longer(all_of(stats), names_to = "stat") %>%
+      group_by(across(all_of(c(keys, "stat")))) %>%
+      summarise(lo = quantile(value, 0.025), hi = quantile(value, 0.975), mid = mean(value),
+        sd = sd(value), .groups = "drop"),
+    by = c(keys, "stat")) %>%
+    mutate(outside = obs < lo | obs > hi, z = (obs - mid) / sd)
+}
+ppc_parts <- list(
+  `By visit age` = list(part = "by_age", stats = c("q10", "q50", "q90", "meanQ")),
+  `By entry age` = list(part = "by_age0", stats = c("q50", "q90", "meanQ", "slope50")),
+  Change = list(part = "slopes", stats = c("q10", "q25", "q50", "q75", "q90", "fast")),
+  Level = list(part = "level", stats = c("q10", "q50", "q90")))
+ppc_cmp_all <- function(res_list) imap_dfr(res_list, function(res, model) imap_dfr(ppc_parts, ~ ppc_compare(res, .x$part, .x$stats) %>%
+  mutate(Check = .y))  %>% mutate(Model = model)) %>%
+  mutate(Model = factor(Model, names(ppc_designs)), Outcome = factor(Outcome, outcome_levels))
+ppc_cmp <- ppc_cmp_all(ppc_res)
+ppc_cmp_prior <- ppc_cmp_all(ppc_res_prior)
+model_colors <- setNames(c("grey55", "#2a78d6"), names(ppc_designs))
+```
+
+```{r}
+#| label: tbl-ppc
+#| tbl-cap: "Statistics outside their 95% predictive interval / number of statistics, and in brackets the root mean square standardized discrepancy (observed minus replicated mean, over the replicated SD; about 1 for a well-calibrated model). Class drawn from each participant's membership probabilities or from their posterior class probabilities. With 8,776 participants the intervals are narrow, so small discrepancies are flagged."
+bind_rows(`Membership` = ppc_cmp_prior, `Posterior` = ppc_cmp, .id = "Class drawn from") %>%
+  group_by(Model, `Class drawn from`, Check = factor(Check, names(ppc_parts))) %>%
+  summarise(cell = sprintf("%d/%d [%.1f]", sum(outside), n(), sqrt(mean(z^2))), .groups = "drop") %>%
+  pivot_wider(names_from = Check, values_from = cell) %>% knitr::kable()
+```
+
+```{r}
+#| label: fig-ppc-change
+#| fig-cap: "Within-person change: percentiles of each participant's OLS slope of Z on age (participants with 2+ observations spanning 1+ year). Black points: observed; bars: 95% predictive intervals from 200 simulated data sets, with each participant's class drawn from their posterior class probabilities."
+#| fig-height: 4.6
+d_change <- ppc_cmp %>% filter(Check == "Change", stat != "fast") %>%
+  mutate(pct = factor(c(q10 = "10th", q25 = "25th", q50 = "50th", q75 = "75th", q90 = "90th")[stat],
+    c("10th", "25th", "50th", "75th", "90th")), x = as.integer(pct) + if_else(as.integer(Model) == 1, -0.15, 0.15))
+p_ppc_change <- ggplot(d_change) +
+  geom_hline(yintercept = 0, colour = "grey80") +
+  geom_errorbar(aes(x, ymin = lo, ymax = hi, colour = Model), width = 0.25, linewidth = 1) +
+  geom_point(data = d_change %>% distinct(Outcome, pct, obs), aes(as.integer(pct), obs), size = 2.2) +
+  facet_wrap(~ Outcome, nrow = 1, scales = "free_y", labeller = labeller(Outcome = label_wrap_gen(12))) +
+  scale_x_continuous(breaks = 1:5, labels = c(10, 25, 50, 75, 90)) +
+  scale_colour_manual(values = model_colors, name = NULL) +
+  labs(x = "Percentile of within-person slope", y = "Slope (Z per year)") + th
+ggsave(file.path(fig_dir, "fig-ppc-change.png"), p_ppc_change, width = 12, height = 4.6, dpi = 200)
+p_ppc_change
+```
+
+```{r}
+#| label: fig-ppc-age
+#| fig-cap: "Distribution by age at the visit: 10th, 50th and 90th percentiles of Z in 5-year age bins. Black points: observed; bands: 95% predictive intervals from 200 simulated data sets (class from the posterior). Axis cut at −3 and 4."
+#| fig-height: 6.5
+d_age <- ppc_cmp %>% filter(Check == "By visit age", stat != "meanQ") %>%
+  mutate(age = as.numeric(sub("^[\\(\\[]([0-9.]+),.*", "\\1", as.character(bin))) + 2.5)
+p_ppc_age <- ggplot(d_age, aes(age)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi, group = stat, fill = Model), alpha = 0.35) +
+  geom_point(aes(y = obs), size = 1.4) +
+  facet_grid(Model ~ Outcome, labeller = labeller(Outcome = label_wrap_gen(12), Model = label_wrap_gen(14))) +
+  scale_fill_manual(values = model_colors, guide = "none") + coord_cartesian(ylim = c(-3, 4)) +
+  labs(x = "Age at visit (bin midpoint)", y = "Z: 10th, 50th, 90th percentiles") + th
+ggsave(file.path(fig_dir, "fig-ppc-age.png"), p_ppc_age, width = 12, height = 6.5, dpi = 200)
+p_ppc_age
+```
+
+What the checks show:
+
+- **Fast decliners.** Last Friday's model under-predicted the steepest within-person declines in cognition (90th percentile of the memory slope `r fmt(ppc_cmp %>% filter(Check == "Change", stat == "q90", Outcome == "Memory") %>% pull(obs) %>% first(), 2)` Z/year observed, interval `r with(ppc_cmp %>% filter(Check == "Change", stat == "q90", Outcome == "Memory", Model == names(ppc_designs)[1]), sprintf("%.2f–%.2f", lo, hi))`). The current best covers it (`r with(ppc_cmp %>% filter(Check == "Change", stat == "q90", Outcome == "Memory", Model == "Current best"), sprintf("%.2f–%.2f", lo, hi))`) and nearly covers executive function.
+- **Distribution by age.** The current best tracks the 10th, 50th and 90th percentiles at almost every age for hippocampus, tau and cognition. The 10th percentile of amyloid after 80 is lower than either model predicts.
+- **PET change is less variable than simulated.** In both models the simulated amyloid and tau slopes spread wider than the observed ones (the 10th and 25th percentiles are too negative): repeat scans agree more closely than the model's residual variance implies. Worth checking how the PET residual and Brownian-motion variances are split.
+- With classes drawn from membership probabilities alone (table), the current best over-predicts cognitive slopes, because a simulated fast decliner can be given a long follow-up; this is the dropout link the posterior draw respects.
+
+# Neuropathology by class
+
+```{r}
+#| label: autopsy
+data(phc_neuropath, package = "NACCADRC")
+yn <- function(x, yes, no) case_when(x %in% yes ~ 1, x %in% no ~ 0)
+np <- phc_neuropath %>% transmute(NACCID, age_death = PHC_AgeDeath,
+  ADNC = yn(PHC_ADNC, c("Intermediate", "High"), c("Not AD", "Low")),
+  Braak = yn(PHC_B_SCORE, "BRAAK Stage V-VI", c("None", "BRAAK Stage I-II", "BRAAK Stage III-IV")),
+  TDP = yn(PHC_TDP43, grep("^Yes", levels(factor(PHC_TDP43)), value = TRUE), "No"),
+  HS = yn(PHC_HS_S, "Yes", "No"),
+  Lewy = yn(PHC_LEWY_ANY, grep("^Brainstem", levels(factor(PHC_LEWY_ANY)), value = TRUE), "None"),
+  Infarcts = yn(PHC_INFA, "Yes", "No"),
+  CAA = yn(PHC_CVD_CAA_ANY, "Mild, Moderate, or Severe", "None"))
+findings <- c(ADNC = "ADNC intermediate/high", Braak = "Braak V–VI", TDP = "TDP-43",
+  HS = "Hippocampal sclerosis", Lewy = "Lewy bodies", Infarcts = "Infarcts", CAA = "CAA")
+last_age <- ddl %>% group_by(id) %>% summarise(last_age = max(age), .groups = "drop")
+autopsy <- f$pprob %>% inner_join(ddl %>% distinct(id, NACCID), by = "id") %>%
+  inner_join(np, by = "NACCID") %>% left_join(last_age, by = "id") %>%
+  mutate(Class = factor(class_labels[class], class_labels), gap = age_death - last_age)
+# percent with the finding (number assessed); cells with fewer than 10 with or
+# without the finding are suppressed
+pct <- function(x, w = rep(1, length(x))) {
+  ok <- !is.na(x); n <- sum(ok); pos <- sum(x[ok])
+  if (pos < 10 || n - pos < 10) return(sprintf("<10 (%d)", n))
+  sprintf("%.0f%% (%d)", 100 * weighted.mean(x[ok], w[ok]), n)
+}
+dir.create("designs/ppc", showWarnings = FALSE)
+```
+
+`r fmt(nrow(autopsy), 0)` of the `r fmt(nrow(f$pprob), 0)` participants have NACC neuropathology data, a median of `r fmt(median(autopsy$gap, na.rm = TRUE))` years after their last visit. Autopsy participants are a selected group (older, more often demented at their last visit), so the percentages describe them, not each class as a whole.
+
+```{r}
+#| label: tbl-autopsy
+#| tbl-cap: "Neuropathology by modal class: percent with the finding (number assessed). Cells with fewer than 10 participants with or without the finding are suppressed."
+autopsy_tab <- autopsy %>% group_by(Class) %>%
+  summarise(Autopsied = fmt(n(), 0), `Median age at death` = fmt(median(age_death, na.rm = TRUE)),
+    `Median years from last visit` = fmt(median(gap, na.rm = TRUE)),
+    across(all_of(names(findings)), pct), .groups = "drop") %>%
+  rename(!!!setNames(names(findings), findings))
+knitr::kable(autopsy_tab)
+```
+
+```{r}
+#| label: tbl-autopsy-w
+#| tbl-cap: "The same percentages weighted by each participant's posterior class probability (number assessed: participants with the finding assessed, all classes contributing)."
+prob_cols <- grep("^prob", names(f$pprob), value = TRUE)
+autopsy_w <- map_dfr(seq_len(K), function(k) {
+  w <- autopsy[[prob_cols[k]]]
+  tibble(Class = class_labels[k], `Effective n` = fmt(sum(w), 0),
+    !!!map(setNames(names(findings), findings), ~ pct(autopsy[[.x]], w)))
+})
+knitr::kable(autopsy_w)
+```
+
+```{r}
+#| label: tbl-autopsy-or
+#| tbl-cap: "Odds ratios (95% CI) for each finding versus healthy aging, by modal class, adjusted for age at death (and for ADNC for the non-AD findings); logistic regression."
+autopsy_or <- map_dfr(names(findings), function(y) {
+  covs <- if (y %in% c("ADNC", "Braak")) "age_death" else c("age_death", "ADNC")
+  glm(reformulate(c("Class", covs), y), family = binomial, data = autopsy) %>%
+    broom::tidy(exponentiate = TRUE, conf.int = TRUE) %>% filter(startsWith(term, "Class")) %>%
+    transmute(Finding = findings[[y]], Class = sub("^Class", "", term),
+      `OR (95% CI)` = sprintf("%.2f (%.2f, %.2f)", estimate, conf.low, conf.high))
+}) %>% pivot_wider(names_from = Class, values_from = `OR (95% CI)`)
+knitr::kable(autopsy_or)
+saveRDS(list(modal = autopsy_tab, weighted = autopsy_w, or = autopsy_or),
+  file.path("designs", "ppc", "autopsy-by-class_K3.RDS"))
+```
+
+- **The two disease classes are Alzheimer's at autopsy; healthy aging mostly is not.** Intermediate/high ADNC and Braak V–VI are several times more common in early and late onset than in healthy aging, most of all in early onset, after adjusting for age at death.
+- **Late onset carries the most TDP-43.** About half of the late-onset participants assessed have TDP-43, against about a fifth in healthy aging; the odds ratio remains large after adjusting for ADNC and age at death. Hippocampal sclerosis is raised in both disease classes.
+- **Early onset has more Lewy bodies and CAA** beyond what ADNC explains; infarcts do not differ by class.
+- Weighting by posterior class probability gives nearly the same percentages, so modal assignment is not driving these differences.
+
+# Two, three or four classes
+
+The final design was refit with K = 2 and K = 4, starting from the K = 3 estimates: with one class dropped (K = 2: healthy aging plus either disease class; both starts reached the same fit) or one class split in two (K = 4: each class in turn, its copies nudged apart). The held-out score is the out-of-sample check below, repeated for each K (`designs/ppc/last-visit-K234.RDS`).
+
+```{r}
+#| label: tbl-K
+#| tbl-cap: "Final design with K = 2, 3 and 4 classes. Held-out score: summed log predictive density of each participant's last observation of each outcome, relative to K = 3 (SE); positive = better. ‡: stopped at 200 iterations (twice); two different starting splits reached the same log-likelihood (within 0.3) and the same classes, but the Hessian is singular, so there are no standard errors."
+k_fits <- list(`2` = readRDS(design_fit_path(best, 2, "fromK3-map12")), `3` = f,
+  `4` = readRDS(sub("\\.RDS$", "_unconverged.RDS", design_fit_path(best, 4, "fromK3-map1233"))))
+lv_k <- readRDS(file.path("designs", "ppc", "last-visit-K234.RDS"))
+lv_k_diff <- lv_k %>% select(model, Outcome, id, lpd) %>%
+  left_join(lv_k %>% filter(model == "K3") %>% select(Outcome, id, lpd_ref = lpd), by = c("Outcome", "id")) %>%
+  group_by(model) %>% summarise(diff = sum(lpd - lpd_ref), se = sqrt(n()) * sd(lpd - lpd_ref))
+bic <- function(x) -2 * x$loglik + length(x$best) * log(x$ns)
+k_tab <- imap_dfr(k_fits, function(x, k) {
+  pp <- as.matrix(x$pprob[, grep("^prob", names(x$pprob))])
+  tibble(K = paste0(k, if (k == "4") " ‡" else ""), Parameters = length(x$best), `Log-likelihood` = fmt(x$loglik),
+    BIC = fmt(bic(x), 0), `BIC vs K = 3` = sprintf("%+.0f", bic(x) - bic(f)),
+    `Held-out vs K = 3` = with(filter(lv_k_diff, model == paste0("K", k)), if (k == "3") "0" else sprintf("%+.0f (%.0f)", diff, se)),
+    `Class sizes` = paste(fmt(as.numeric(table(x$pprob$class)), 0), collapse = " / "),
+    `Mean posterior prob.` = fmt(mean(apply(pp, 1, max)), 2))
+})
+knitr::kable(k_tab)
+```
+
+```{r}
+#| label: tbl-K4
+#| tbl-cap: "K = 4 classes against the K = 3 classes (modal class), with entry characteristics and the observed first-visit level and within-person slope (Z/year, participants with 2+ observations spanning 6+ months) of memory and executive function. Higher Z = worse."
+f4 <- k_fits[["4"]]
+k4_order <- c(1, 3, 2, 4)   # the two healthy-aging classes first
+k4_labels <- c("1" = "4-1: Healthy aging, high", "3" = "4-3: Healthy aging, average", "2" = "4-2: Early onset", "4" = "4-4: Late onset")
+cls4 <- f4$pprob %>% select(id, k4 = class) %>% left_join(cls %>% select(id, k3 = class, age0, Dx, APOE_group), by = "id")
+cog4 <- ddl_qz %>% filter(outcome %in% 4:5) %>% inner_join(cls4 %>% select(id, k4), by = "id") %>%
+  group_by(k4, outcome, id) %>% arrange(age, .by_group = TRUE) %>%
+  summarise(z0 = first(Z), sl = if (n() >= 2 && diff(range(age)) > 0.5) coef(lm(Z ~ age))[2] else NA_real_, .groups = "drop") %>%
+  group_by(k4, outcome) %>% summarise(cell = sprintf("%+.2f / %+.2f", mean(z0), mean(sl, na.rm = TRUE)), .groups = "drop") %>%
+  pivot_wider(names_from = outcome, values_from = cell, names_prefix = "o")
+k4_tab <- cls4 %>% count(k4, k3) %>% mutate(k3 = class_labels[k3]) %>% pivot_wider(names_from = k3, values_from = n, values_fill = 0) %>%
+  left_join(cls4 %>% group_by(k4) %>% summarise(`Median entry age` = sprintf("%.1f", median(age0)),
+    `APOE e4 carriers` = sprintf("%.0f%%", 100 * mean(APOE_group %in% c("e4 heterozygote", "e4e4"))),
+    `Dementia at entry` = sprintf("%.0f%%", 100 * mean(Dx == "Dementia"))), by = "k4") %>%
+  left_join(cog4, by = "k4") %>% rename(`Memory: entry / slope` = o4, `Executive: entry / slope` = o5) %>%
+  mutate(k4 = factor(k4, k4_order)) %>% arrange(k4) %>% mutate(`K = 4 class` = k4_labels[as.character(k4)]) %>%
+  select(`K = 4 class`, all_of(class_labels), everything(), -k4)
+knitr::kable(k4_tab)
+k4_split <- k4_tab %>% filter(grepl("Healthy", `K = 4 class`))
+lv_k4_cls <- lv_k %>% filter(model == "K4") %>% select(Outcome, id, c4 = class_rest) %>%
+  left_join(lv_k %>% filter(model %in% c("K3", "K4")) %>% select(model, Outcome, id, lpd) %>%
+    pivot_wider(names_from = model, values_from = lpd), by = c("Outcome", "id")) %>%
+  mutate(healthy = c4 %in% c(1, 3)) %>% group_by(healthy) %>% summarise(diff = sum(K4 - K3))
+```
+
+- **K = 2 is clearly worse.** It merges the two disease classes (the K = 2 disease class holds 938 of the 945 early-onset and 992 of the 1,324 late-onset participants; the other 332 late-onset participants join healthy aging): BIC rises by `r fmt(bic(k_fits[["2"]]) - bic(f), 0)` and the held-out score falls by `r fmt(-lv_k_diff$diff[lv_k_diff$model == "K2"], 0)`, almost all on memory and executive function.
+- **K = 4 splits healthy aging, not a disease class.** Starting from a split of healthy aging or of late onset, the fit ended in the same place, dividing healthy aging into two classes that differ in level, not in change: one enters younger and about 0.7–0.9 SD better on memory and executive function, with the same slopes and APOE mix as the other. Early and late onset carry over almost unchanged (`r fmt(sum(cls4$k3 == 2 & cls4$k4 == 2) / sum(cls4$k3 == 2) * 100, 0)`% and `r fmt(sum(cls4$k3 == 3 & cls4$k4 == 4) / sum(cls4$k3 == 3) * 100, 0)`% stay together). A start that split early onset stopped at a log-likelihood 528 lower.
+- **K = 4 is better by BIC (`r fmt(bic(f) - bic(k_fits[["4"]]), 0)`) and slightly better out of sample (`r sprintf("%+.0f", lv_k_diff$diff[lv_k_diff$model == "K4"])`).** `r fmt(100 * lv_k4_cls$diff[lv_k4_cls$healthy] / sum(lv_k4_cls$diff), 0)`% of the held-out gain is in the two healthy-aging classes, and bias and interval coverage are unchanged on every outcome. This is the usual pattern when the random intercept is not normal: a mixture of two normals fits a skewed or heavy-tailed spread of baseline cognition better, and BIC rewards it with a new class.
+- **Proposal: keep K = 3 as the main model** and report K = 4 as a sensitivity analysis. The extra class describes baseline level, which the random intercept is meant to carry, and the K = 4 fit has no standard errors.
+
+# Open questions and next steps
+
+- **Final design:** `-te2-teh` (time since entry for cognition and hippocampal atrophy). Its first run stopped on a flat ridge; a restart from those estimates converged in 39 iterations without moving the log-likelihood.
+- **Check the optimum.** The usual random-start search cannot run with the Brownian-motion term (it needed a patch to lcmm's `mpjlcmm`); refit the final design from two or three perturbed starting points instead.
+- **Dropout sensitivity analysis** on the final design, targeting the early-dropout pattern.
+- **Number of classes:** K = 3 kept; K = 4 splits healthy aging by baseline cognitive level (see above). A random intercept with heavier tails than the normal, if lcmm allows it, would test whether that split is only a distributional artifact.
+- **Memory and executive function move together** within a class (person-level correlation about 0.46 in classes 1 and 2), which the model treats as independent given class. A joint cognitive sub-model would capture it.
+- **Latent disease time:** not next. Person-level deviations do not line up across imaging and cognition within a class, so a shared continuous disease clock beyond the class is weakly supported.
+- **For discussion:** which trend display to standardize on, and whether to relabel class 2 as fast progressors.

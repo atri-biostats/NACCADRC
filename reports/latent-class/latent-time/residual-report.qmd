@@ -1,0 +1,239 @@
+---
+title: "Outcome Mismatch and Neuropathology"
+subtitle: "Leave-one-outcome-out mismatch scores from the latent-class, latent-time model, checked against autopsy"
+date: today
+params:
+  K: 2
+  sample: "sub"
+format:
+  html:
+    toc: true
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Code"
+    fig-width: 10
+    fig-dpi: 150
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+<!--
+Reads fits/residuals_K<K>_<sample>.RDS from residual-analysis.R. Render with
+  quarto render residual-report.qmd -P K:2 -P sample:sub
+-->
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(knitr)
+library(broom)
+K <- params$K; sample <- params$sample
+res <- readRDS(file.path("fits", sprintf("residuals_K%d_%s.RDS", K, sample)))
+long <- readRDS("../clariti-long-atn-union-data.RDS")
+id_map <- long %>% distinct(id, NACCID, age0, SEX, APOE)
+data(phc_neuropath, package = "NACCADRC")
+data(uds_ftldlbd, package = "NACCADRC")
+outcome_levels <- c("Hippocampal atrophy", "Amyloid PET", "Tau PET", "Memory", "Executive function")
+res <- res %>% mutate(outcome = factor(outcome, levels = outcome_levels)) %>%
+  left_join(id_map, by = "id")
+z_wide <- res %>% select(id, NACCID, outcome, z) %>%
+  pivot_wider(names_from = outcome, values_from = z)
+```
+
+# Method
+
+For each participant and outcome, the model's population parameters (from
+the $K = `r K`$ fit to the `r sample` sample, at their posterior medians)
+are held fixed, and the participant's class and time shift are inferred
+from their **other** outcomes. That posterior predicts the held-out
+outcome's mean covariate-adjusted level, including the random-intercept,
+residual, class, and time-shift uncertainty. The mismatch score is
+$$
+z_{ij} = \frac{\bar e_{ij} - \text{predicted mean}}{\text{predictive SD}},
+$$
+so $z > 0$ means outcome $j$ is worse than the participant's other
+outcomes predict. Every participant in the analysis is scored (all
+`r format(n_distinct(res$id), big.mark = ",")`), whichever sample the model
+was fit to. Parameter uncertainty is not propagated, so the scores are for
+screening and description.
+
+The signature of interest for LATE or hippocampal sclerosis is a high
+hippocampal-atrophy score: more atrophy than amyloid, tau, and cognition
+predict. A high memory or executive-function score means cognition is
+worse than imaging predicts.
+
+# Calibration
+
+Under the model, scores should be roughly standard normal: about 2.3% above
+2 and 2.3% below -2.
+
+```{r}
+#| label: tbl-calibration
+#| tbl-cap: "Mismatch scores by outcome."
+res %>% group_by(Outcome = outcome) %>%
+  summarise(Participants = n(), Mean = mean(z), SD = sd(z),
+    `z > 2 (%)` = 100 * mean(z > 2), `z < -2 (%)` = 100 * mean(z < -2)) %>%
+  kable(digits = c(0, 0, 2, 2, 1, 1), format.args = list(big.mark = ","))
+```
+
+```{r}
+#| label: fig-calibration
+#| fig-cap: "Distribution of mismatch scores by outcome, with the standard normal density (dashed)."
+#| fig-height: 3
+ggplot(res, aes(z)) +
+  geom_histogram(aes(y = after_stat(density)), binwidth = 0.25, fill = "grey60") +
+  stat_function(fun = dnorm, linetype = "dashed") +
+  facet_wrap(~ outcome, nrow = 1, labeller = label_wrap_gen(14)) +
+  coord_cartesian(xlim = c(-5, 5)) +
+  labs(x = "Mismatch score z", y = "Density") +
+  theme_bw() + theme(panel.grid.minor = element_blank())
+```
+
+# Autopsy check
+
+```{r}
+#| label: autopsy
+np <- phc_neuropath %>%
+  filter(NACCID %in% res$NACCID) %>%
+  transmute(NACCID, age_death = PHC_AgeDeath,
+    `TDP-43` = case_when(grepl("^Yes", PHC_TDP43) ~ "Present", PHC_TDP43 == "No" ~ "Absent"),
+    `Hippocampal sclerosis` = case_when(PHC_HS_S == "Yes" ~ "Present", PHC_HS_S == "No" ~ "Absent"),
+    ADNC = case_when(PHC_ADNC %in% c("Intermediate", "High") ~ "Intermediate/high",
+      PHC_ADNC %in% c("Not AD", "Low") ~ "None/low"),
+    `Lewy bodies` = case_when(grepl("^Brainstem", PHC_LEWY_ANY) ~ "Present", PHC_LEWY_ANY == "None" ~ "Absent"),
+    Infarcts = case_when(PHC_INFA == "Yes" ~ "Present", PHC_INFA == "No" ~ "Absent"))
+last_obs <- long %>% group_by(NACCID) %>% summarise(last_age = max(age), .groups = "drop")
+autopsy <- z_wide %>% inner_join(np, by = "NACCID") %>% left_join(last_obs, by = "NACCID") %>%
+  mutate(gap = age_death - last_age)
+pathologies <- c("TDP-43", "Hippocampal sclerosis", "ADNC", "Lewy bodies", "Infarcts")
+```
+
+`r nrow(autopsy)` scored participants have NACC neuropathology data. The
+median time from their last observation to death is
+`r round(median(autopsy$gap, na.rm = TRUE), 1)` years (IQR
+`r paste(round(quantile(autopsy$gap, c(.25, .75), na.rm = TRUE), 1), collapse = "-")`).
+
+```{r}
+#| label: tbl-autopsy-n
+#| tbl-cap: "Neuropathology among scored autopsy participants."
+map_dfr(pathologies, function(p) autopsy %>% count(value = .data[[p]]) %>%
+    mutate(Pathology = p)) %>%
+  mutate(value = replace_na(value, "Not assessed")) %>%
+  pivot_wider(names_from = value, values_from = n, values_fill = 0) %>%
+  select(Pathology, Absent, None = `None/low`, Present, `Intermediate/high`, `Not assessed`) %>%
+  kable()
+```
+
+```{r}
+#| label: fig-autopsy-z
+#| fig-cap: "Mismatch scores by neuropathology (autopsy participants with each outcome and the pathology assessed). Boxes: quartiles; points: means."
+#| fig-height: 8
+autopsy_long <- autopsy %>%
+  pivot_longer(all_of(outcome_levels), names_to = "Outcome", values_to = "z") %>%
+  filter(!is.na(z)) %>%
+  pivot_longer(all_of(pathologies), names_to = "Pathology", values_to = "status") %>%
+  filter(!is.na(status)) %>%
+  mutate(Outcome = factor(Outcome, levels = outcome_levels),
+    Pathology = factor(Pathology, levels = pathologies),
+    status = factor(status, levels = c("Absent", "None/low", "Present", "Intermediate/high")))
+ggplot(autopsy_long, aes(x = status, y = z, fill = status %in% c("Present", "Intermediate/high"))) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  geom_boxplot(outlier.size = 0.4, width = 0.6) +
+  stat_summary(fun = mean, geom = "point", size = 1.8) +
+  facet_grid(Outcome ~ Pathology, scales = "free_x", labeller = label_wrap_gen(14)) +
+  scale_fill_manual(values = c(`FALSE` = "grey85", `TRUE` = "#DF8F44"), guide = "none") +
+  coord_cartesian(ylim = c(-4, 4)) +
+  labs(x = NULL, y = "Mismatch score z") +
+  theme_bw() + theme(panel.grid.minor = element_blank(), strip.text.y = element_text(size = 8))
+```
+
+```{r}
+#| label: tbl-autopsy-diff
+#| tbl-cap: "Mean mismatch score with the pathology minus without (95% CI, Welch t-test), by outcome."
+autopsy_long %>%
+  mutate(present = status %in% c("Present", "Intermediate/high")) %>%
+  group_by(Pathology, Outcome) %>%
+  filter(n_distinct(present) == 2, sum(present) >= 5) %>%
+  summarise(test = list(t.test(z[present], z[!present])), n = n(), n_present = sum(present),
+    .groups = "drop") %>%
+  mutate(diff = map_dbl(test, ~ unname(diff(rev(.x$estimate)))),
+    lo = map_dbl(test, ~ .x$conf.int[1]), hi = map_dbl(test, ~ .x$conf.int[2]),
+    p = map_dbl(test, "p.value"),
+    `Difference (95% CI)` = sprintf("%.2f (%.2f, %.2f)", diff, lo, hi),
+    `n (present)` = sprintf("%d (%d)", n, n_present)) %>%
+  select(Pathology, Outcome, `n (present)`, `Difference (95% CI)`, p) %>%
+  kable(digits = 3)
+```
+
+## Hippocampal mismatch and TDP-43 / hippocampal sclerosis
+
+Does more atrophy than predicted signal TDP-43 or hippocampal sclerosis,
+beyond Alzheimer's pathology and age at death?
+
+```{r}
+#| label: tbl-tdp-model
+#| tbl-cap: "Logistic regressions of TDP-43 and hippocampal sclerosis on the hippocampal mismatch score, adjusted for ADNC (intermediate/high vs none/low) and age at death. Odds ratio per 1-unit z."
+fit_path <- function(path) {
+  d <- autopsy %>% filter(!is.na(.data[[path]]), !is.na(`Hippocampal atrophy`), !is.na(ADNC)) %>%
+    mutate(y = .data[[path]] == "Present", z_hipp = `Hippocampal atrophy`)
+  glm(y ~ z_hipp + ADNC + age_death, family = binomial, data = d) %>%
+    tidy(exponentiate = TRUE, conf.int = TRUE) %>%
+    filter(term == "z_hipp") %>%
+    transmute(Pathology = path, n = nrow(d), `Present` = sum(d$y),
+      `OR per unit z (95% CI)` = sprintf("%.2f (%.2f, %.2f)", estimate, conf.low, conf.high),
+      p = p.value)
+}
+bind_rows(fit_path("TDP-43"), fit_path("Hippocampal sclerosis")) %>% kable(digits = 3)
+```
+
+```{r}
+#| label: tbl-high-hipp
+#| tbl-cap: "Prevalence of TDP-43 and hippocampal sclerosis by hippocampal mismatch group (autopsy participants)."
+autopsy %>% filter(!is.na(`Hippocampal atrophy`)) %>%
+  mutate(group = cut(`Hippocampal atrophy`, c(-Inf, -1, 1, Inf),
+    labels = c("z < -1 (less atrophy than predicted)", "-1 to 1", "z > 1 (more atrophy than predicted)"))) %>%
+  group_by(`Hippocampal mismatch` = group) %>%
+  summarise(n = n(),
+    `TDP-43 present (%)` = 100 * mean(`TDP-43` == "Present", na.rm = TRUE),
+    `TDP-43 assessed` = sum(!is.na(`TDP-43`)),
+    `HS present (%)` = 100 * mean(`Hippocampal sclerosis` == "Present", na.rm = TRUE),
+    `ADNC int./high (%)` = 100 * mean(ADNC == "Intermediate/high", na.rm = TRUE)) %>%
+  kable(digits = 1)
+```
+
+# Who has large mismatches?
+
+Descriptive characteristics of participants (all, not only autopsy) whose
+hippocampal atrophy or cognition is much worse than their other outcomes
+predict ($z > 2$), compared with everyone else.
+
+```{r}
+#| label: tbl-high-mismatch
+#| tbl-cap: "Characteristics of participants with large mismatches (z > 2) for hippocampal atrophy and for memory, versus the rest."
+last_etiology <- uds_ftldlbd %>% arrange(NACCID, VISITDATE) %>% group_by(NACCID) %>%
+  summarise(e = last(na.omit(as.character(NACCETPR))), .groups = "drop") %>%
+  mutate(etiology = case_when(is.na(e) | e == "Missing/unknown" ~ "Missing",
+    grepl("^Not applicable", e) ~ "Not impaired", grepl("^Alzheimer", e) ~ "AD",
+    grepl("^FTLD|^Corticobasal|^Progressive supranuclear", e) ~ "FTLD spectrum",
+    grepl("^Lewy", e) ~ "Lewy body disease", grepl("^Vascular", e) ~ "Vascular",
+    grepl("^Limbic", e) ~ "LATE", TRUE ~ "Other"))
+describe <- function(flag) {
+  z_wide %>% left_join(id_map %>% select(id, age0, SEX, APOE), by = "id") %>%
+    left_join(last_etiology %>% select(NACCID, etiology), by = "NACCID") %>%
+    mutate(group = if_else(!is.na(.data[[flag]]) & .data[[flag]] > 2, paste(flag, "z > 2"), "Rest"),
+      e4 = grepl("e4", APOE)) %>%
+    filter(!is.na(.data[[flag]])) %>%
+    group_by(group) %>%
+    summarise(n = n(), `Median age at first visit` = median(age0), `Female (%)` = 100 * mean(SEX == "Female"),
+      `e4 carrier (%)` = 100 * mean(e4),
+      `AD (%)` = 100 * mean(etiology == "AD"), `Not impaired (%)` = 100 * mean(etiology == "Not impaired"),
+      `FTLD (%)` = 100 * mean(etiology == "FTLD spectrum"), `Lewy (%)` = 100 * mean(etiology == "Lewy body disease"),
+      `Vascular (%)` = 100 * mean(etiology == "Vascular"), `Other (%)` = 100 * mean(etiology %in% c("Other", "LATE")),
+      .groups = "drop")
+}
+bind_rows(describe("Hippocampal atrophy"), describe("Memory") %>% filter(group != "Rest")) %>%
+  kable(digits = 1, format.args = list(big.mark = ","))
+```

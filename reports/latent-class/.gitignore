@@ -1,0 +1,10 @@
+# Track source only. Fits, RDS/CSV data, logs, compiled Stan models, rendered
+# reports and figures are built from NACC participant data and stay local.
+*
+!*/
+!.gitignore
+!*.R
+!*.qmd
+!*.stan
+!*.sh
+!*.md

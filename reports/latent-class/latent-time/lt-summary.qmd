@@ -1,0 +1,570 @@
+---
+title: "Latent-Class, Latent-Time Model: Summary of Results"
+subtitle: "lctjm_v2: five outcomes on a shared disease timeline with class-specific trajectories"
+date: today
+params:
+  K: 3
+  sample: "sub"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Code"
+    fig-width: 10
+    fig-dpi: 150
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+<!--
+Summary of fits/lctjm_K<K>_<sample>.RDS. Also reads the integrated LOO results
+(fits/loo_int_K*_<sample>.RDS, loo-integrated.R) and the scores and class
+assignments for all participants (fits/residuals_K<K>_<sample>.RDS,
+residual-analysis.R). Render with
+  quarto render lt-summary.qmd -P K:3 -P sample:sub
+-->
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(posterior)
+library(cmdstanr)
+library(knitr)
+library(gtsummary)
+library(broom)
+K <- params$K; sample <- params$sample
+ref_age <- 70
+fit <- readRDS(file.path("fits", sprintf("lctjm_K%d_%s.RDS", K, sample)))
+sd_full <- readRDS(file.path("data", sprintf("standata_K%d_full.RDS", K)))
+ids_full <- readRDS(file.path("data", sprintf("ids_K%d_full.RDS", K)))
+res <- readRDS(file.path("fits", sprintf("residuals_K%d_%s.RDS", K, sample)))
+long <- readRDS("../clariti-long-atn-union-data.RDS")
+data(phc_neuropath, package = "NACCADRC")
+data(uds_ftldlbd, package = "NACCADRC")
+outcome_levels <- c("Hippocampal atrophy", "Amyloid PET", "Tau PET", "Memory", "Executive function")
+dr <- as_draws_rvars(fit$draws(c("alpha", "beta_s", "beta_x", "gamma", "sigma_delta", "sigma_y", "tau")))
+med <- function(x) median(x)
+
+# class assignment and posterior mean time shift for every participant
+# (from residual-analysis.R: population parameters at posterior medians)
+person <- res %>% distinct(id, delta_mean, across(starts_with("p", ignore.case = FALSE) & matches("^p\\d+$"))) %>%
+  mutate(class = max.col(as.matrix(select(., matches("^p\\d+$")))))
+```
+
+```{r}
+#| label: class-labels
+# Labels by rule (class numbering is arbitrary): the class with the steepest
+# memory slope is fast-progressing AD; of the rest, the one with the lowest
+# mean level at the reference age is stable aging; any other class is
+# moderate decline.
+alpha_m <- matrix(median(dr$alpha), 5, K); beta_m <- matrix(median(dr$beta_s), 5, K)
+fast <- which.max(beta_m[4, ])
+stable <- setdiff(seq_len(K), fast)[which.min(colMeans(alpha_m)[-fast])]
+others <- setdiff(seq_len(K), c(fast, stable))
+class_label <- character(K)
+class_label[stable] <- "Stable aging"; class_label[fast] <- "Fast-progressing AD"
+class_label[others] <- if (length(others) == 1) "Moderate decline" else paste("Moderate decline", seq_along(others))
+class_order <- c(stable, others, fast)
+label_levels <- class_label[class_order]
+class_n <- table(factor(person$class, levels = seq_len(K)))
+class_name <- function(k) sprintf("%s (n=%s)", class_label[k], format(class_n[k], big.mark = ",", trim = TRUE))
+class_levels <- class_name(class_order)
+class_colors <- setNames(c("#374E55", "#00A1D5", "#B24745", "#DF8F44", "#6A6599")[seq_len(K)], class_levels)
+person <- person %>% mutate(Class = factor(class_label[class], levels = label_levels)) %>%
+  left_join(long %>% distinct(id, NACCID, age0, SEX, EDUC, APOE, Dx), by = "id")
+```
+
+```{r}
+#| label: provisional-note
+#| echo: false
+#| results: asis
+if (sample == "sub") cat("::: {.callout-note}\n**Development fit.** The model was fit to a",
+  "subsample of", format(readRDS(file.path("data", sprintf("standata_K%d_sub.RDS", K)))$N, big.mark = ","),
+  "participants stratified by the mpjlcmm $K = 4$ classes. Class assignments, time shifts, and",
+  "mismatch scores for all", format(nrow(person), big.mark = ","), "participants use its population",
+  "parameters at their posterior medians. Re-render with `-P sample:full` once the full-data fit is available.\n:::\n")
+```
+
+# Key findings
+
+- **Three classes, selected by cross-validation.** Integrated leave-one-participant-out
+  cross-validation clearly prefers $K = 3$ over $K = 2$, and $K = 4$
+  adds nothing (@sec-selection). The classes are
+  `r paste(class_name(class_order), collapse = "; ")`.
+- **Classes now differ by rate of decline, not age at onset.** Each
+  participant's time shift places them along their class's trajectory.
+  mpjlcmm's early-onset AD class falls mostly in fast-progressing AD, and
+  its late-onset AD class mostly in moderate decline; within classes, the
+  time shifts order participants by stage (for example, the mpjlcmm
+  "healthy, amyloid rising" group sits years behind on every class
+  trajectory) (@sec-delta).
+- **Moderate decline is a slower, later AD course with frequent
+  co-pathology.** Its amyloid rises along the timeline, its APOE e4
+  odds ratios resemble fast-progressing AD's, and at autopsy most have
+  intermediate/high Alzheimer's neuropathologic change, with the highest
+  TDP-43 prevalence of the three classes, at an older age at death than
+  fast-progressing AD (@sec-autopsy). In the development subsample fit
+  this class looked more like mixed non-AD pathology; the full-data fit
+  does not support that.
+- **Non-AD pathology shows up within classes, not as a class.** The
+  hippocampal mismatch score (atrophy beyond what a participant's other
+  outcomes predict) identifies TDP-43 and hippocampal sclerosis at autopsy
+  (see `residual-report.html`).
+
+# Model
+
+Each outcome $j$ (hippocampal atrophy, amyloid PET, tau PET, memory,
+executive function) is on the diagnosis-reweighted severity scale $Z$
+(higher is worse), as in the mpjlcmm analysis. For participant $i$ in class
+$k$, observation $n$ of outcome $j$ at age $t_n$:
+$$
+Z_n = \alpha_{jk} + \beta_{jk}\,(t_n - `r ref_age` + \delta_i) + \mathbf{x}_n^\top \boldsymbol\beta^{x}_j + u_{ij} + \varepsilon_n,
+$$
+with $\delta_i \sim N(0, \sigma_\delta)$ a time shift (years) shared by all
+of participant $i$'s outcomes, $u_{ij} \sim N(0, \tau_j)$ a random
+intercept (integrated out), $\varepsilon_n \sim N(0, \sigma_j)$, class
+slopes $\beta_{jk} \ge 0$ (monotone trajectories), covariates sex,
+education, and the practice indicator, and class membership multinomial
+logistic in APOE group. $t_n - `r ref_age` + \delta_i$ is the
+participant's **disease age**: their age shifted to where they sit on
+their class's trajectory. Priors on class-specific parameters are centered
+on the mpjlcmm solution, with SD 0.5 for levels and 0.05 Z/year for
+slopes; chains start there, and labels are checked across chains rather
+than constrained.
+
+# Model selection and convergence {#sec-selection}
+
+```{r}
+#| label: tbl-loo
+#| tbl-cap: "Integrated PSIS-LOO by number of classes (time shifts integrated out). Higher ELPD is better; differences are from the best converged fit (max R-hat < 1.1)."
+# model selection uses the sample with the most K compared (the development
+# subsample when only one K has been fit to the full data)
+sel_sample <- sample
+loo_files <- list.files("fits", pattern = sprintf("^loo_int_K\\d+_%s\\.RDS$", sel_sample), full.names = TRUE)
+if (length(loo_files) < 2) {
+  sel_sample <- "sub"
+  loo_files <- list.files("fits", pattern = "^loo_int_K\\d+_sub\\.RDS$", full.names = TRUE)
+}
+loos <- setNames(map(loo_files, readRDS), paste0("K", sub(".*_K(\\d+)_.*", "\\1", loo_files)))
+conv <- map_dfr(names(loos), function(nm) {
+  f <- readRDS(file.path("fits", sprintf("lctjm_%s_%s.RDS", nm, sel_sample)))
+  s <- f$summary(c("alpha", "beta_s", "beta_x", "sigma_delta", "sigma_y", "tau"), "rhat", "ess_bulk")
+  tibble(model = nm, `Max R-hat` = max(s$rhat, na.rm = TRUE), `Min bulk ESS` = min(s$ess_bulk, na.rm = TRUE),
+    Divergences = sum(f$diagnostic_summary(quiet = TRUE)$num_divergent))
+})
+# reference: the best converged fit (max R-hat < 1.1)
+converged <- conv$model[conv$`Max R-hat` < 1.1]
+best <- converged[which.max(map_dbl(loos[converged], ~ .x$estimates["elpd_loo", "Estimate"]))]
+map_dfr(names(loos), function(nm) {
+  cmp <- loo::loo_compare(loos[[best]], loos[[nm]])
+  tibble(model = nm, ELPD = loos[[nm]]$estimates["elpd_loo", "Estimate"],
+    SE = loos[[nm]]$estimates["elpd_loo", "SE"], p_loo = loos[[nm]]$estimates["p_loo", "Estimate"],
+    `Difference from best (SE)` = if (nm == best) "0" else
+      sprintf("%+.1f (%.1f)", loos[[nm]]$estimates["elpd_loo", "Estimate"] -
+        loos[[best]]$estimates["elpd_loo", "Estimate"], as.numeric(cmp[2, "se_diff"])),
+    `Pareto k > 0.7` = sum(loo::pareto_k_values(loos[[nm]]) > 0.7))
+}) %>% left_join(conv, by = "model") %>%
+  mutate(K = as.integer(sub("K", "", model)),
+    `Difference from best (SE)` = if_else(model %in% converged, `Difference from best (SE)`,
+      paste(`Difference from best (SE)`, "(not converged)"))) %>%
+  arrange(K) %>% select(K, everything(), -model) %>%
+  kable(digits = c(0, 1, 1, 1, 0, 0, 3, 0, 0), format.args = list(big.mark = ","))
+```
+
+```{r}
+#| label: selection-note
+#| echo: false
+#| results: asis
+if (sel_sample != sample) cat("Model selection is from fits to the development subsample",
+  "(the same participants for every K); the summary below is from the", sample, "data fit.\n\n")
+```
+
+The usual PSIS-LOO on the saved log likelihood conditions on each
+participant's time shift, a participant-specific parameter, and is
+unreliable here (hundreds of Pareto $k > 0.7$). The integrated version
+removes $\delta_i$ by quadrature before leaving participants out.
+
+# Class trajectories on the disease timeline
+
+Class mean trajectories by disease age ($t - `r ref_age` + \delta$, shown
+as age + time shift), averaged over each class's own sex and education mix
+(the model is linear in these, so this is the curve at the class's mean
+covariate values) at the first assessment, so each curve describes a
+typical member of the class. Curves are mapped to the severity quantile scale $Q = \Phi(Z)$, with 95%
+credible bands. Each curve spans the 5th to 95th percentile of its class
+members' disease ages for that outcome.
+
+```{r}
+#| label: trajectories
+blocks <- tibble(b = seq_len(sd_full$Nblock), start = sd_full$block_start, end = sd_full$block_end)
+subj_of_block <- rep(seq_len(sd_full$N), sd_full$subj_block_end - sd_full$subj_block_start + 1)
+obs <- tibble(n = seq_len(sd_full$Nobs),
+  i = rep(subj_of_block, blocks$end - blocks$start + 1),
+  j = sd_full$outcome, age = sd_full$t + ref_age, Y = sd_full$Y) %>%
+  mutate(id = ids_full[i], Outcome = factor(outcome_levels[j], levels = outcome_levels),
+    female = sd_full$X_obs[, 1], educ_c = sd_full$X_obs[, 2], retest = sd_full$X_obs[, 3]) %>%
+  left_join(person %>% select(id, class, Class, delta_mean), by = "id")
+
+# each class's mean covariates (female share, centered education) over its
+# members, and covariate effects at their posterior medians
+class_cov <- obs %>% distinct(id, class, female, educ_c) %>% group_by(class) %>%
+  summarise(p_female = mean(female), educ_c = mean(educ_c), .groups = "drop")
+bx <- matrix(median(dr$beta_x), sd_full$P, 5)
+
+# observations adjusted to the curves' reference: own sex, education, and
+# practice effects replaced by the class mean sex and education effects
+obs <- obs %>% left_join(class_cov %>% rename(cp_female = p_female, ceduc_c = educ_c), by = "class") %>%
+  mutate(Y_adj = Y - (bx[1, j] * female + bx[2, j] * educ_c + bx[3, j] * retest) +
+      (bx[1, j] * cp_female + bx[2, j] * ceduc_c),
+    disease_age = age + delta_mean, Q = pnorm(Y_adj),
+    Class = factor(class_name(class), levels = class_levels))
+ranges <- obs %>% group_by(class, j) %>%
+  summarise(lo = quantile(disease_age, 0.05), hi = quantile(disease_age, 0.95), .groups = "drop")
+traj <- pmap_dfr(ranges, function(class, j, lo, hi) {
+  s <- seq(lo, hi, length.out = 60)
+  cc <- class_cov[class_cov$class == class, ]
+  curve <- dr$alpha[j, class] + dr$beta_s[j, class] * (s - ref_age) +
+    dr$beta_x[1, j] * cc$p_female + dr$beta_x[2, j] * cc$educ_c
+  tibble(class = class, j = j, disease_age = s,
+    estimate = pnorm(median(curve)), lower = pnorm(quantile2(curve, 0.025)),
+    upper = pnorm(quantile2(curve, 0.975)))
+}) %>%
+  mutate(Outcome = factor(outcome_levels[j], levels = outcome_levels),
+    Class = factor(class_name(class), levels = class_levels))
+```
+
+```{r}
+#| label: fig-traj-outcome
+#| fig-cap: "Class trajectories on the disease timeline, by outcome (median and 95% credible band)."
+#| fig-height: 4
+ggplot(traj, aes(disease_age, estimate, colour = Class, fill = Class)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.2, colour = NA) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ Outcome, nrow = 1, labeller = label_wrap_gen(14)) +
+  coord_cartesian(ylim = c(0, 1)) +
+  scale_colour_manual(values = class_colors, name = NULL) +
+  scale_fill_manual(values = class_colors, name = NULL) +
+  labs(x = "Disease age (age + time shift, years)", y = "Severity quantile") +
+  theme_bw() + theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+```{r}
+#| label: fig-traj-class
+#| fig-cap: "Class trajectories on the disease timeline, by class: the order in which outcomes worsen."
+#| fig-height: 4
+ggplot(traj, aes(disease_age, estimate, colour = Outcome, fill = Outcome)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.15, colour = NA) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ Class, nrow = 1, labeller = label_wrap_gen(24)) +
+  coord_cartesian(ylim = c(0, 1)) +
+  scale_colour_manual(values = c("#374E55", "#DF8F44", "#00A1D5", "#B24745", "#79AF97"), name = NULL) +
+  scale_fill_manual(values = c("#374E55", "#DF8F44", "#00A1D5", "#B24745", "#79AF97"), name = NULL) +
+  labs(x = "Disease age (age + time shift, years)", y = "Severity quantile") +
+  theme_bw() + theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+```{r}
+#| label: tbl-slopes
+#| tbl-cap: "Class-specific slopes (Z per year of disease age; posterior median and 95% credible interval) and levels at disease age 70 (Z)."
+expand_grid(j = 1:5, k = class_order) %>%
+  mutate(Outcome = outcome_levels[j], Class = class_label[k],
+    slope = map2_chr(j, k, ~ { x <- dr$beta_s[.x, .y]; sprintf("%.3f (%.3f, %.3f)", median(x), quantile2(x, .025), quantile2(x, .975)) }),
+    level = map2_chr(j, k, ~ { x <- dr$alpha[.x, .y]; sprintf("%.2f (%.2f, %.2f)", median(x), quantile2(x, .025), quantile2(x, .975)) })) %>%
+  select(Outcome, Class, `Slope (Z/year)` = slope, `Level at 70 (Z)` = level) %>%
+  pivot_wider(names_from = Class, values_from = c(`Slope (Z/year)`, `Level at 70 (Z)`), names_glue = "{Class}: {.value}") %>%
+  kable()
+```
+
+## Observed data on the disease timeline
+
+Observations plotted against each participant's disease age (age plus
+posterior mean time shift), with spaghetti for 100 randomly sampled
+participants per class. Aligning participants by their time shifts should
+make each class's observations follow its trajectory more tightly than
+they do against plain age. Observations are adjusted to the curves'
+reference: each observation's own sex, education, and practice effects are
+replaced by its class's average sex and education effects at the first
+assessment (covariate effects at posterior medians). Participant-level
+random intercepts are not removed.
+
+```{r}
+#| label: fig-observed
+#| fig-cap: "Observed severity quantiles against disease age, with class trajectories."
+#| fig-height: 8
+set.seed(20261025)
+sp <- obs %>% distinct(id, Class) %>% group_by(Class) %>% slice_sample(n = 100) %>% pull(id)
+ggplot(traj, aes(disease_age, estimate)) +
+  geom_point(data = obs, aes(y = Q), size = 0.25, alpha = 0.05, colour = "grey30") +
+  geom_line(data = filter(obs, id %in% sp), aes(y = Q, group = id), linewidth = 0.25, alpha = 0.5, colour = "grey45") +
+  geom_ribbon(aes(ymin = lower, ymax = upper, fill = Class), alpha = 0.3) +
+  geom_line(aes(colour = Class), linewidth = 1.1) +
+  facet_grid(Class ~ Outcome, labeller = labeller(Outcome = label_wrap_gen(14), Class = label_wrap_gen(16))) +
+  coord_cartesian(xlim = c(40, 110), ylim = c(0, 1)) +
+  scale_colour_manual(values = class_colors, guide = "none") +
+  scale_fill_manual(values = class_colors, guide = "none") +
+  labs(x = "Disease age (age + time shift, years)", y = "Severity quantile") +
+  theme_bw() + theme(panel.grid.minor = element_blank(), strip.text.y = element_text(size = 8))
+```
+
+# Time shifts {#sec-delta}
+
+```{r}
+#| label: delta-mpjlcmm
+m4 <- readRDS("../fits/mpjlcmm_K4.RDS")$pprob
+m4_info <- m4 %>% select(id, class4 = class) %>% left_join(long %>% distinct(id, age0, Dx), by = "id") %>%
+  group_by(class4) %>% summarise(n = n(), age = median(age0), dem = mean(Dx == "Dementia"), .groups = "drop")
+h4 <- m4_info$class4[which.max(m4_info$n)]; e4c <- m4_info$class4[which.min(m4_info$age)]
+r4 <- m4_info %>% filter(!class4 %in% c(h4, e4c)) %>% arrange(dem)
+lab4 <- setNames(c("Amyloid-negative aging", "Healthy, amyloid rising", "Early-onset AD", "Late-onset AD"),
+  c(h4, r4$class4[1], e4c, r4$class4[2]))
+person <- person %>% left_join(m4 %>% select(id, class4 = class), by = "id") %>%
+  mutate(mpjlcmm_K4 = factor(lab4[as.character(class4)], levels = lab4[c(as.character(h4), r4$class4[1], e4c, r4$class4[2])]))
+```
+
+The time shifts have a posterior median SD of
+`r round(median(dr$sigma_delta), 1)` years (95% CrI
+`r paste(round(quantile2(dr$sigma_delta, c(.025, .975)), 1), collapse = "-")`).
+
+```{r}
+#| label: fig-delta
+#| fig-cap: "Posterior mean time shifts by class (left) and, within each class, by mpjlcmm K = 4 class (right). Positive: further along the class trajectory than age alone implies."
+#| fig-height: 4
+p1 <- ggplot(person, aes(Class, delta_mean, fill = Class)) +
+  geom_violin(scale = "width") + geom_boxplot(width = 0.12, fill = "white", outlier.shape = NA) +
+  scale_fill_manual(values = setNames(class_colors, label_levels), guide = "none") +
+  labs(x = NULL, y = "Time shift (years)") + theme_bw() +
+  theme(axis.text.x = element_text(angle = 15, hjust = 1))
+p2 <- ggplot(person %>% filter(!is.na(mpjlcmm_K4)), aes(mpjlcmm_K4, delta_mean, fill = Class)) +
+  geom_boxplot(outlier.size = 0.3, position = position_dodge2(preserve = "single")) +
+  scale_fill_manual(values = setNames(class_colors, label_levels), name = NULL) +
+  labs(x = "mpjlcmm K = 4 class", y = "Time shift (years)") + theme_bw() +
+  theme(axis.text.x = element_text(angle = 15, hjust = 1), legend.position = "bottom")
+patchwork::wrap_plots(p1, p2, widths = c(1, 1.6))
+```
+
+```{r}
+#| label: tbl-mpjlcmm
+#| tbl-cap: "Latent-time classes (columns) versus mpjlcmm K = 4 classes (rows), all participants."
+person %>% count(`mpjlcmm K = 4` = mpjlcmm_K4, Class) %>%
+  pivot_wider(names_from = Class, values_from = n, values_fill = 0) %>%
+  kable(format.args = list(big.mark = ","))
+```
+
+# Characteristics by class
+
+```{r}
+#| label: tbl-characteristics
+#| tbl-cap: "Participant characteristics by latent-time class (all participants)."
+last_etiology <- uds_ftldlbd %>% arrange(NACCID, VISITDATE) %>% group_by(NACCID) %>%
+  summarise(e = last(na.omit(as.character(NACCETPR))), .groups = "drop") %>%
+  mutate(`Last primary etiology` = case_when(is.na(e) | e == "Missing/unknown" ~ NA_character_,
+    grepl("^Not applicable", e) ~ "Not impaired", grepl("^Alzheimer", e) ~ "AD",
+    grepl("^FTLD|^Corticobasal|^Progressive supranuclear", e) ~ "FTLD spectrum",
+    grepl("^Lewy", e) ~ "Lewy body disease", grepl("^Vascular", e) ~ "Vascular",
+    grepl("^Limbic", e) ~ "LATE", TRUE ~ "Other") %>%
+    factor(levels = c("Not impaired", "AD", "FTLD spectrum", "Lewy body disease", "Vascular", "LATE", "Other")))
+person %>%
+  left_join(last_etiology %>% select(NACCID, `Last primary etiology`), by = "NACCID") %>%
+  mutate(`APOE group` = case_when(APOE == "e3e3" ~ "e3e3", APOE %in% c("e2e2", "e3e2") ~ "e2 carrier",
+    APOE %in% c("e3e4", "e4e2") ~ "e4 heterozygote", APOE == "e4e4" ~ "e4e4") %>%
+    factor(levels = c("e3e3", "e2 carrier", "e4 heterozygote", "e4e4"))) %>%
+  select(Class, `Age at first visit` = age0, Sex = SEX, `Education (years)` = EDUC, `APOE group`,
+    `Diagnosis at first visit` = Dx, `Last primary etiology`, `Time shift (years)` = delta_mean) %>%
+  tbl_summary(by = Class, statistic = list(all_continuous() ~ "{median} ({p25}, {p75})"),
+    digits = all_continuous() ~ 1, missing_text = "(Missing)") %>%
+  add_overall(last = TRUE) %>% bold_labels()
+```
+
+## APOE and class membership
+
+```{r}
+#| label: tbl-apoe
+#| tbl-cap: "APOE group odds ratios for class membership versus stable aging, relative to e3e3 (posterior median and 95% credible interval)."
+g <- dr$gamma  # P_pi x (K - 1), class K is the reference (coefficients 0)
+coef_k <- function(row, k) if (k == K) rvar(0) else g[row, k]
+groups <- c("e2 carrier", "e4 heterozygote", "e4e4")
+expand_grid(k = setdiff(class_order, stable), r = 2:4) %>%
+  mutate(Comparison = paste(class_label[k], "vs stable aging"), `APOE group` = groups[r - 1],
+    OR = map2_chr(k, r, ~ { x <- exp(coef_k(.y, .x) - coef_k(.y, stable))
+      sprintf("%.2f (%.2f, %.2f)", median(x), quantile2(x, .025), quantile2(x, .975)) })) %>%
+  select(`APOE group`, Comparison, OR) %>%
+  pivot_wider(names_from = Comparison, values_from = OR) %>%
+  kable()
+```
+
+## Covariate effects
+
+```{r}
+#| label: tbl-covariates
+#| tbl-cap: "Shared covariate effects by outcome (Z scale; posterior median and 95% credible interval)."
+covs <- c("Female (vs male)", "Education (per year)", "Retest (vs first assessment)")
+expand_grid(p = 1:3, j = 1:5) %>%
+  filter(!(p == 3 & j <= 3)) %>%
+  mutate(Outcome = factor(outcome_levels[j], levels = outcome_levels), Covariate = covs[p],
+    est = map2_chr(p, j, ~ { x <- dr$beta_x[.x, .y]; sprintf("%.3f (%.3f, %.3f)", median(x), quantile2(x, .025), quantile2(x, .975)) })) %>%
+  select(Outcome, Covariate, est) %>%
+  pivot_wider(names_from = Covariate, values_from = est, values_fill = "") %>%
+  arrange(Outcome) %>% kable()
+```
+
+# Neuropathology by class {#sec-autopsy}
+
+```{r}
+#| label: autopsy
+np <- phc_neuropath %>% transmute(NACCID, age_death = PHC_AgeDeath,
+  TDP = case_when(grepl("^Yes", PHC_TDP43) ~ 1, PHC_TDP43 == "No" ~ 0),
+  HS = case_when(PHC_HS_S == "Yes" ~ 1, PHC_HS_S == "No" ~ 0),
+  ADNC = case_when(PHC_ADNC %in% c("Intermediate", "High") ~ 1, PHC_ADNC %in% c("Not AD", "Low") ~ 0),
+  Lewy = case_when(grepl("^Brainstem", PHC_LEWY_ANY) ~ 1, PHC_LEWY_ANY == "None" ~ 0),
+  Infarcts = case_when(PHC_INFA == "Yes" ~ 1, PHC_INFA == "No" ~ 0))
+autopsy <- person %>% inner_join(np, by = "NACCID")
+pct <- function(x) sprintf("%.0f%% (%d)", 100 * mean(x, na.rm = TRUE), sum(!is.na(x)))
+```
+
+`r nrow(autopsy)` participants have NACC neuropathology data.
+
+```{r}
+#| label: tbl-autopsy
+#| tbl-cap: "Neuropathology by latent-time class: percent with the finding (number assessed)."
+autopsy %>% group_by(Class) %>%
+  summarise(n = n(), `Median age at death` = median(age_death, na.rm = TRUE),
+    `ADNC intermediate/high` = pct(ADNC), `TDP-43` = pct(TDP), `Hippocampal sclerosis` = pct(HS),
+    `Lewy bodies` = pct(Lewy), Infarcts = pct(Infarcts)) %>%
+  kable(digits = 0)
+```
+
+```{r}
+#| label: tbl-autopsy-or
+#| tbl-cap: "Odds ratios for each finding versus fast-progressing AD, adjusted for age at death (and ADNC for non-AD findings); logistic regression."
+autopsy <- autopsy %>% mutate(Class = relevel(factor(Class, levels = label_levels), ref = class_label[fast]))
+map_dfr(c("ADNC", "TDP", "HS", "Lewy", "Infarcts"), function(y) {
+  covs <- if (y == "ADNC") "age_death" else c("age_death", "ADNC")
+  glm(reformulate(c("Class", covs), y), family = binomial, data = autopsy) %>%
+    tidy(exponentiate = TRUE, conf.int = TRUE) %>% filter(startsWith(term, "Class")) %>%
+    transmute(Finding = recode(y, TDP = "TDP-43", HS = "Hippocampal sclerosis", Lewy = "Lewy bodies",
+      ADNC = "ADNC intermediate/high"), Class = sub("^Class", "", term),
+      `OR (95% CI)` = sprintf("%.2f (%.2f, %.2f)", estimate, conf.low, conf.high))
+}) %>%
+  pivot_wider(names_from = Class, values_from = `OR (95% CI)`) %>% kable()
+```
+
+The hippocampal mismatch score (atrophy beyond what a participant's other
+outcomes predict) identifies TDP-43 and hippocampal sclerosis within
+classes; see `residual-report.html`.
+
+# Posterior predictive checks {#sec-ppc}
+
+```{r}
+#| label: ppc-load
+ppc_file <- file.path("fits", sprintf("ppc_K%d_%s.RDS", K, sample))
+has_ppc <- file.exists(ppc_file)
+if (has_ppc) ppc <- readRDS(ppc_file)
+```
+
+Replicated data sets are simulated from the posterior (`ppc.R`) for the
+same participants, ages, covariates, and visit pattern. Each replicate
+draws every participant's latent quantities anew: class from their APOE
+group's prior class probabilities, time shift from $N(0, \sigma_\delta)$,
+random intercepts, and residual noise. This asks whether the model can
+regenerate the data's distributions without knowing anyone's class or
+time shift. Each check compares an observed statistic (points) with its
+distribution over the replicated data sets (bars and boxes).
+`r if (has_ppc) paste(n_distinct(ppc$by_age$replicated$draw), "replicated data sets.") else "Run ppc.R to add this section."`
+
+```{r}
+#| label: fig-ppc-age
+#| fig-cap: "Distribution of each outcome by 5-year age bin: observed 10th, 50th, and 90th percentiles and mean (points; red if outside the interval) against their 95% posterior predictive intervals (bars), on the severity quantile scale Q. Bins with fewer than 30 observations are omitted."
+#| fig-height: 9
+#| eval: !expr has_ppc
+# quantiles of Z map to quantiles of Q = Phi(Z); the mean is of Q itself
+ppc_stats <- c(q10 = "10th percentile", q50 = "Median", meanQ = "Mean", q90 = "90th percentile")
+to_q <- function(d) d %>% mutate(across(c(q10, q50, q90), pnorm))
+rep_int <- ppc$by_age$replicated %>% to_q() %>%
+  pivot_longer(all_of(names(ppc_stats)), names_to = "stat") %>%
+  group_by(Outcome, bin, stat) %>%
+  summarise(lo = quantile(value, 0.025), hi = quantile(value, 0.975), .groups = "drop")
+obs_age <- ppc$by_age$observed %>% filter(n >= 30) %>% to_q() %>%
+  pivot_longer(all_of(names(ppc_stats)), names_to = "stat")
+inner_join(obs_age, rep_int, by = c("Outcome", "bin", "stat")) %>%
+  mutate(stat = factor(ppc_stats[stat], levels = ppc_stats),
+    Outcome = factor(Outcome, levels = outcome_levels),
+    age = as.numeric(sub("\\[(\\d+),.*", "\\1", bin)) + 2.5,
+    outside = value < lo | value > hi) %>%
+  ggplot(aes(age)) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 1.5, colour = "grey55") +
+  geom_point(aes(y = value, colour = outside), size = 1.6) +
+  facet_grid(Outcome ~ stat, labeller = labeller(Outcome = label_wrap_gen(12))) +
+  scale_colour_manual(values = c(`FALSE` = "black", `TRUE` = "#B24745"),
+    labels = c("within interval", "outside interval"), name = NULL) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = "Age (5-year bins)", y = "Severity quantile Q") +
+  theme_bw() + theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+```{r}
+#| label: fig-ppc-slopes
+#| fig-cap: "Within-person annualized change. For each participant with 2+ observations of an outcome spanning 1+ year, the OLS slope of Z on age is computed. Points: percentiles of these slopes across participants (not means), and the share of participants declining faster than 0.1 Z/year, each computed once from the observed data; black if within, red if outside, the 95% interval of the same statistic over the replicated data sets. Boxes: 50% and whiskers: 95% of the posterior predictive distribution."
+#| fig-height: 4.2
+#| eval: !expr has_ppc
+slope_stats <- c(q10 = "10th pct", q25 = "25th pct", q50 = "Median", q75 = "75th pct", q90 = "90th pct",
+  fast = "Share > 0.1/yr")
+rep_s <- ppc$slopes$replicated %>% pivot_longer(all_of(names(slope_stats)), names_to = "stat") %>%
+  mutate(stat = factor(slope_stats[stat], levels = slope_stats), Outcome = factor(Outcome, levels = outcome_levels))
+obs_s <- ppc$slopes$observed %>% pivot_longer(all_of(names(slope_stats)), names_to = "stat") %>%
+  mutate(stat = factor(slope_stats[stat], levels = slope_stats), Outcome = factor(Outcome, levels = outcome_levels))
+# observed statistic outside the 95% interval of its replicated distribution?
+obs_s <- obs_s %>% left_join(rep_s %>% group_by(Outcome, stat) %>%
+    summarise(lo = quantile(value, 0.025), hi = quantile(value, 0.975), .groups = "drop"),
+  by = c("Outcome", "stat")) %>%
+  mutate(outside = factor(value < lo | value > hi, levels = c(FALSE, TRUE)))
+ggplot(rep_s, aes(Outcome, value)) +
+  stat_summary(fun.data = function(x) data.frame(ymin = quantile(x, .025), lower = quantile(x, .25),
+    middle = median(x), upper = quantile(x, .75), ymax = quantile(x, .975)),
+    geom = "boxplot", fill = "grey85", width = 0.6) +
+  geom_point(data = obs_s, aes(colour = outside), size = 2) +
+  facet_wrap(~ stat, nrow = 1, scales = "free_y") +
+  scale_colour_manual(values = c(`FALSE` = "black", `TRUE` = "#B24745"),
+    labels = c("within interval", "outside interval"), name = NULL, drop = FALSE) +
+  labs(x = NULL, y = "Z per year (share for the last panel)") +
+  theme_bw() + theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid.minor = element_blank(),
+    legend.position = "bottom")
+```
+
+```{r}
+#| label: tbl-ppc
+#| tbl-cap: "Posterior predictive p-values, P(replicated statistic >= observed). Values near 0 or 1 flag misfit."
+#| eval: !expr has_ppc
+ppp <- function(part, stats) {
+  o <- ppc[[part]]$observed; r <- ppc[[part]]$replicated
+  map_dfr(stats, function(st) inner_join(o %>% select(Outcome, obs = all_of(st)),
+      r %>% select(Outcome, draw, rep = all_of(st)), by = "Outcome") %>%
+    group_by(Outcome) %>% summarise(p = mean(rep >= obs), .groups = "drop") %>% mutate(stat = st))
+}
+bind_rows(
+  ppp("slopes", c("q10", "q50", "q90", "fast")) %>%
+    mutate(stat = paste("Change:", recode(stat, q10 = "10th pct", q50 = "median", q90 = "90th pct", fast = "share > 0.1/yr"))),
+  ppp("level", c("q10", "q50", "q90")) %>%
+    mutate(stat = paste("Participant mean level:", recode(stat, q10 = "10th pct", q50 = "median", q90 = "90th pct")))) %>%
+  pivot_wider(names_from = Outcome, values_from = p) %>%
+  select(Statistic = stat, any_of(outcome_levels)) %>%
+  kable(digits = 2)
+```
+
+# Caveats
+
+- **Class assignments and time shifts for reporting** use the population
+  parameters at their posterior medians (`residual-analysis.R`), so they
+  carry no parameter uncertainty`r if (sample == "sub") "; this is a development fit to a subsample, and the full-data fit replaces it" else ""`.
+- **Linear trajectories in Z.** Class trajectories are straight lines in
+  disease age on the Z scale (S-shaped on the quantile scale). A monotone
+  spline in disease age is the natural extension if posterior predictive
+  checks show systematic curvature.
+- **Time shifts are relative to each class's own trajectory**, so their
+  values are comparable within a class, not across classes.
+- **Autopsy** is available for about 8% of participants, a selected group,
+  and TDP-43 was assessed in about 60% of them.
