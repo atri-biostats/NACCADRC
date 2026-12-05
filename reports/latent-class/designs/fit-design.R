@@ -37,6 +37,17 @@
 # Saved as _fromK<k>-map<abc..>.RDS; several maps can be run and the best
 # converged one is kept. --restart and --check apply to it as well. e.g.
 #   nohup Rscript designs/fit-design.R ns2-cur-age-udsc-nwg-bm-te2-teh 4 --from-K=3 --map=1,2,2,3 > designs/fits/ns2-cur-age-udsc-nwg-bm-te2-teh_K4_fromK3-map1223.log 2>&1 &
+# --fix-u22=Z1,Z5: for these outcomes (random intercept + age slope), fix the
+# Cholesky element u22 of the random-effect covariance (the slope variation
+# independent of the intercept) at 1e-6 with posfix: each person's deviation
+# is then one random effect scaled by (1 + r * age_c). Both K = 3 fits put
+# u22 on this boundary, which leaves the Hessian singular. mpjlcmm converts
+# B to Cholesky factors with chol() and applies posfix to those, so B gets
+# v3 = v2^2 / v1 + 1e-12. Run parts get a "-u22" suffix
+# (e.g. _seeded-u22.RDS). e.g.
+#   LC_FITS=fits-ftp nohup Rscript designs/fit-design.R ns2-cur-age-udsc-nwg-bm-te2-teh 3 \
+#     --seed=ns2-cur-age-udsc-nwg-bm-te2-teh --seed-file=designs/fits-ftp/ns2-cur-age-udsc-nwg-bm-te2-teh_K3_seeded_unconverged.RDS \
+#     --fix-u22=Z1,Z5 --cores=6 > designs/fits-ftp/ns2-cur-age-udsc-nwg-bm-te2-teh_K3_u22.log 2>&1 &
 
 args <- commandArgs(trailingOnly = TRUE)
 opt <- function(name, default) {
@@ -52,6 +63,7 @@ check_only <- "--check" %in% args
 restart <- "--restart" %in% args
 from_K <- as.integer(opt("from-K", NA))
 map_K <- as.integer(strsplit(opt("map", ""), ",")[[1]])
+fix_u22 <- strsplit(opt("fix-u22", ""), ",")[[1]]
 stopifnot(is.na(from_K) || length(map_K) == K)
 stopifnot(K >= 2, design_id != "ns2-cur-apoe" || n_searches == 0)
 
@@ -82,6 +94,7 @@ longitudinal <- as.call(c(as.name("list"), lapply(templates, as.name)))
 
 # 2. seeded run (or, with --from-K, a run started from this design at another K)
 run_part <- if (is.na(from_K)) "seeded" else sprintf("fromK%d-map%s", from_K, paste(map_K, collapse = ""))
+if (length(fix_u22)) run_part <- paste0(run_part, "-u22")
 if (is.na(from_K)) {
   seed_path <- opt("seed-file", design_fit_path(seed_from, K))   # --seed-file: e.g. an unconverged fit
   stopifnot("Seed fit not found" = file.exists(seed_path))
@@ -99,9 +112,27 @@ if (restart) {
   message(sprintf("Restarting from %s (%d parameters)", start_path, length(B)))
 }
 
+posfix <- NULL
+if (length(fix_u22)) {
+  stopifnot("--fix-u22: unknown outcome" = all(fix_u22 %in% outcome_specs$y))
+  # parameter layout as in seed_values(): membership, then each template's
+  # parameters without its own membership intercepts
+  tmpl_names <- map(templates, function(t) { tm <- get(t, envir = globalenv()); names(tm$best)[-seq_len(tm$N[1])] })
+  offset <- length(B) - sum(lengths(tmpl_names)) + c(0, cumsum(lengths(tmpl_names)))
+  for (y in fix_u22) {
+    j <- match(y, outcome_specs$y)
+    stopifnot("--fix-u22: outcome has no random slope" = "varcov 3" %in% tmpl_names[[j]])
+    p <- offset[j] + match(c("varcov 1", "varcov 2", "varcov 3"), tmpl_names[[j]])
+    B[p[3]] <- B[p[2]]^2 / B[p[1]] + 1e-6^2
+    posfix <- c(posfix, p[3])
+  }
+  message(sprintf("Fixing u22 = 1e-6 for %s (parameters %s)", paste(fix_u22, collapse = ", "),
+    paste(posfix, collapse = ", ")))
+}
+
 if (check_only) {
   fit0 <- eval(bquote(mpjlcmm(longitudinal = .(longitudinal), subject = "id", ng = .(K),
-    classmb = .(d$classmb), data = wide_qz, B = .(B), maxiter = 0, verbose = FALSE)))
+    classmb = .(d$classmb), data = wide_qz, B = .(B), maxiter = 0, posfix = .(posfix), verbose = FALSE)))
   message(sprintf("Log-likelihood at the starting values: %.2f (seed fit: %.2f)",
     fit0$loglik, readRDS(seed_path)$loglik))
   quit(save = "no")
@@ -111,7 +142,7 @@ seeded_path <- design_fit_path(d$id, K, run_part)
 if (!file.exists(seeded_path)) {
   started <- Sys.time()
   fit <- eval(bquote(mpjlcmm(longitudinal = .(longitudinal), subject = "id", ng = .(K),
-    classmb = .(d$classmb), data = wide_qz, B = .(B), maxiter = 200,
+    classmb = .(d$classmb), data = wide_qz, B = .(B), maxiter = 200, posfix = .(posfix),
     nproc = .(n_cores), verbose = TRUE)))
   check_converged(fit, basename(seeded_path),
     unconverged_path = sub("\\.RDS$", "_unconverged.RDS", seeded_path))
@@ -150,7 +181,8 @@ if (n_searches > 0) {
 
 # best converged run
 parts <- c(design_fit_path(d$id, K, "seeded"), design_fit_path(d$id, K, paste0("run", seq_len(max(n_searches, 0)))),
-  list.files(design_dir, sprintf("^%s_K%d_fromK\\d+-map\\d+\\.RDS$", d$id, K), full.names = TRUE))
+  list.files(design_dir, sprintf("^%s_K%d_fromK\\d+-map\\d+\\.RDS$", d$id, K), full.names = TRUE),
+  list.files(design_dir, sprintf("^%s_K%d_(seeded|fromK\\d+-map\\d+)-u22\\.RDS$", d$id, K), full.names = TRUE))
 parts <- parts[file.exists(parts)]
 stopifnot("No converged run" = length(parts) > 0)
 fits <- map(parts, readRDS)
@@ -158,6 +190,7 @@ ll <- map_dbl(fits, "loglik")
 best <- fits[[which.max(ll)]]
 saveRDS(best, design_fit_path(d$id, K))
 message("Runs:\n", paste(sprintf("  %s: log-likelihood %.2f", basename(parts), ll), collapse = "\n"))
-message(sprintf("Best: %s; %d parameters, BIC %.1f", basename(parts[which.max(ll)]),
-  length(best$best), -2 * best$loglik + length(best$best) * log(best$ns)))
+n_free <- length(best$best) - length(best$call$posfix)
+message(sprintf("Best: %s; %d free parameters, BIC %.1f", basename(parts[which.max(ll)]),
+  n_free, -2 * best$loglik + n_free * log(best$ns)))
 print(table(class = best$pprob$class))

@@ -309,6 +309,11 @@ seed_values <- function(old_fit, d_old, d_new, K, templates) {
     }
     common <- setdiff(intersect(names(new), names(ob)), grep(" class\\d+$", names(new), value = TRUE))
     new[common] <- ob[common]
+    # other class-specific terms present in both (e.g. te_ns_1 class2, t_entry class3)
+    cls_common <- intersect(names(new), names(ob))
+    cls_common <- cls_common[grepl(" class\\d+$", cls_common) &
+      !sub(" class\\d+$", "", cls_common) %in% new_terms]
+    new[cls_common] <- ob[cls_common]
     uds_new <- setdiff(grep("^uds3( class\\d+)?$", names(new), value = TRUE), names(ob))
     if (length(uds_new)) new[uds_new] <- if ("uds3" %in% names(ob)) ob[["uds3"]] else
       get("m1", envir = globalenv())[[j]]$best[["uds3"]]   # -uds to -udsk: each class starts at the common offset

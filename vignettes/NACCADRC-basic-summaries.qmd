@@ -486,8 +486,11 @@ plot_spaghetti_clariti(dd, value = "HIPPOCAMPUS_ICV", project = "MRI_PROJECT",
 `METATEMPORALSUVR_FTP` in `taupetnpdka` puts MK6240 meta-temporal SUVR on the
 flortaucipir scale by case-mix-weighted equipercentile linking: MK6240 scans
 are weighted to match the flortaucipir scans on age, sex, APOE e4, diagnosis
-and amyloid PET Centiloids before their quantiles are matched. See
-`?harmonize_tau` and `?equipercentile_link`.
+and amyloid PET Centiloids before their quantiles are matched. This is
+equipercentile linking [@kolen2014equating], as NoDiM applied it to amyloid
+PET tracers [@properzi2019nodim], with case-mix weighting in the spirit of
+post-stratification equipercentile equating for nonequivalent groups
+[@kolen2014equating, ch. 5]. See `?harmonize_tau` and `?equipercentile_link`.
 
 ```{r tau-PET-FTP}
 #| code-fold: true

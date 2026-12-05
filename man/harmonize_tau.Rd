@@ -44,3 +44,21 @@ tau <- harmonize_tau(taupetnpdka, amyloidpetgaain, uds_ftldlbd)
 attr(tau, "linking")$weights
 }
 }
+\references{
+Properzi MJ, Buckley RF, Chhatwal JP, Donohue MC, Lois C, Mormino EC,
+Johnson KA, Sperling RA, Schultz AP (2019). Nonlinear Distributional
+Mapping (NoDiM) for harmonization across amyloid-PET radiotracers.
+*NeuroImage*, 186, 446--454. \doi{10.1016/j.neuroimage.2018.11.019}
+
+Kolen MJ, Brennan RL (2014). *Test Equating, Scaling, and Linking: Methods
+and Practices*, 3rd ed. Springer. \doi{10.1007/978-1-4939-0317-7}
+(equipercentile equating; frequency estimation/post-stratification for
+groups that differ in composition).
+
+Hyman JM (1983). Accurate monotonicity preserving cubic interpolation.
+*SIAM Journal on Scientific and Statistical Computing*, 4(4), 645--654.
+\doi{10.1137/0904045}
+}
+\seealso{
+[equipercentile_link()]
+}

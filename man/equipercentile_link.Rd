@@ -73,6 +73,15 @@ For each non-reference batch:
    spline. Beyond the outermost pairs the map extends linearly, with the
    slope of the outer `tail` fraction of the pairs.
 4. The map is applied to every observation in the batch.
+
+This is equipercentile linking (Kolen and Brennan 2014), as used for
+amyloid PET tracers by NoDiM (Properzi et al. 2019), with the groups made
+comparable by weighting, in the spirit of post-stratification
+(frequency-estimation) equipercentile equating for nonequivalent groups
+(Kolen and Brennan 2014, ch. 5). NoDiM matches distributions estimated by
+two-component Gaussian mixtures and assumes the same share of amyloid
+positivity in each sample; here quantiles are empirical and the case-mix
+weights take the place of that assumption.
 }
 \examples{
 set.seed(1)
@@ -83,6 +92,21 @@ y <- ifelse(batch == "A", 1 + sick, 2 * (0.8 + sick)) + rnorm(2 * n, 0, 0.1)
 y_ref <- equipercentile_link(y, batch, "A",
   covariates = data.frame(sick = factor(sick)))
 tapply(y_ref, list(batch, sick), mean)
+}
+\references{
+Properzi MJ, Buckley RF, Chhatwal JP, Donohue MC, Lois C, Mormino EC,
+Johnson KA, Sperling RA, Schultz AP (2019). Nonlinear Distributional
+Mapping (NoDiM) for harmonization across amyloid-PET radiotracers.
+*NeuroImage*, 186, 446--454. \doi{10.1016/j.neuroimage.2018.11.019}
+
+Kolen MJ, Brennan RL (2014). *Test Equating, Scaling, and Linking: Methods
+and Practices*, 3rd ed. Springer. \doi{10.1007/978-1-4939-0317-7}
+(equipercentile equating; frequency estimation/post-stratification for
+groups that differ in composition).
+
+Hyman JM (1983). Accurate monotonicity preserving cubic interpolation.
+*SIAM Journal on Scientific and Statistical Computing*, 4(4), 645--654.
+\doi{10.1137/0904045}
 }
 \seealso{
 [harmonize_tau()]
