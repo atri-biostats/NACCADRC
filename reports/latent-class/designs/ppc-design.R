@@ -60,7 +60,8 @@ design_setup <- function(fit, d, K) {
     filter(!is.na(Z)) %>%
     mutate(j = match(y, specs$y), i = match(id, person$id),
       retest = case_when(y == "Z4" ~ retest4, y == "Z5" ~ retest5, TRUE ~ 0)) %>%
-    arrange(i, j, age)
+    arrange(i, j, age) %>%
+    mutate(age_r = age_c / d$re_scale)   # the random slope variable (age_cd for -cud)
   X_shape <- cbind(1, shape_basis(d$shape, long$age_c))
   terms <- c("intercept", shape_terms(d$shape))
   par <- map(blocks, function(p) {
@@ -115,12 +116,12 @@ design_ppc <- function(fit, d, K, n_rep = 200, seed = 20261106, class_from = c("
   Saa <- rowsum(ac^2, block)[, 1]
   span <- tapply(long$age, block, function(x) diff(range(x)))
   if (re_from == "posterior") {
-    # posterior of b = (intercept, slope on age_c) per block and class k:
+    # posterior of b = (intercept, slope on age_r) per block and class k:
     # precision P = Sigma_k^-1 + X'X / sigma^2, Sigma_k = w_k^2 Sigma (w = 1
     # without -nwg), mean = P^-1 X'(Z - mu_k - fixed) / sigma^2; a 1 x 1 Sigma
     # (int) uses the intercept only. Kept as the 2 x 2 elements (blocks x K),
     # with zero slope terms for int.
-    x <- long$age_c; s2 <- sigma_obs[first]^2
+    x <- long$age_r; s2 <- sigma_obs[first]^2
     Sx <- rowsum(x, block)[, 1]; Sxx <- rowsum(x^2, block)[, 1]
     has_slope <- map_lgl(par, ~ ncol(.x$Sigma) == 2)[block_j]
     Si <- map(par, ~ solve(.x$Sigma))
@@ -162,7 +163,7 @@ design_ppc <- function(fit, d, K, n_rep = 200, seed = 20261106, class_from = c("
         arr <- array(0, c(length(bl), n, n))
         for (b in seq_along(bl)) {
           rr <- rows[b, ]; p <- par[[block_j[bl[b]]]]; Sk <- p$Sigma * p$w[k]^2
-          X <- cbind(1, long$age_c[rr])[, seq_len(ncol(Sk)), drop = FALSE]
+          X <- cbind(1, long$age_r[rr])[, seq_len(ncol(Sk)), drop = FALSE]
           A <- X %*% Sk %*% t(X) + p$sw^2 * outer(long$t_entry[rr], long$t_entry[rr], pmin)
           arr[b, , ] <- A %*% solve(A + diag(p$sigma^2, n))
         }
@@ -225,7 +226,7 @@ design_ppc <- function(fit, d, K, n_rep = 200, seed = 20261106, class_from = c("
       re[bj, seq_len(ncol(S))] <- par[[j]]$w[kb[bj]] *
         matrix(rnorm(length(bj) * ncol(S)), ncol = ncol(S)) %*% chol(S)
     }
-    f <- re[block, 1] + re[block, 2] * long$age_c
+    f <- re[block, 1] + re[block, 2] * long$age_r
     if (any_bm) f <- f + ave(rnorm(nrow(long)) * sw_obs * sqrt(dt), block, FUN = cumsum)
     f
   }
@@ -238,7 +239,7 @@ design_ppc <- function(fit, d, K, n_rep = 200, seed = 20261106, class_from = c("
       u1 <- rnorm(nblock); u2 <- rnorm(nblock)
       re1 <- m1[kk] + l11[kk] * u1
       re2 <- m2[kk] + l21[kk] * u1 + l22[kk] * u2
-      re1[block] + re2[block] * long$age_c
+      re1[block] + re2[block] * long$age_r
     } else {
       f_star <- draw_prior_f(kb)
       e_star <- rnorm(nrow(long), 0, sigma_obs)

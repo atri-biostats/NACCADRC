@@ -52,7 +52,7 @@ last_visit_scores <- function(fit, d, K, hold_out = TRUE) {
   held <- vector("list", nblock)
   for (b in seq_len(nblock)) {
     rr <- row1[b] + 0:(n_b[b] - 1); n <- length(rr); p <- par[[block_j[b]]]
-    X <- cbind(1, long$age_c[rr])[, seq_len(ncol(p$Sigma)), drop = FALSE]
+    X <- cbind(1, long$age_r[rr])[, seq_len(ncol(p$Sigma)), drop = FALSE]
     tt <- long$t_entry[rr]
     BM <- p$sw^2 * outer(tt, tt, pmin)
     keep <- if (n >= 2 && hold_out) seq_len(n - 1) else seq_len(n)

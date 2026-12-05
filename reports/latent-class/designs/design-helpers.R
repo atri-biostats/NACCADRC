@@ -14,6 +14,11 @@
 #     cur  intercept + age slope for hippocampus, memory, executive function;
 #          intercept only for amyloid and tau PET (current)
 #     int  intercept only for every outcome
+#     rsm  intercept + age slope for memory only
+#     cud  as cur, with the random slope per decade of age (age_cd = age_c / 10)
+#          instead of per year: the same model, with slope (co)variances on a
+#          scale closer to the intercept's (x10, x100), for a better-conditioned
+#          numerical Hessian
 #   memb: class-membership (multinomial logit) covariates
 #     apoe    APOE group (current)
 #     agelin  APOE group + age at entry (linear)
@@ -137,7 +142,8 @@ add_membership_columns <- function(data) {
   person <- bind_cols(person %>% select(-APOE_group), as_tibble(b))
   out <- data %>% select(-any_of(c(setdiff(names(person), "id"), "t_entry", "te_ns_1", "te_ns_2"))) %>%
     left_join(person, by = "id") %>%
-    mutate(t_entry = age - age0)   # years since the first visit, the time of -bm (BM needs t >= 0) and -te
+    mutate(t_entry = age - age0,   # years since the first visit, the time of -bm (BM needs t >= 0) and -te
+      age_cd = age_c / 10)         # decades: the random slope variable of -cud designs
   b <- predict(te_basis, out$t_entry)
   bind_cols(out, as_tibble(matrix(as.numeric(b), nrow = nrow(b),
     dimnames = list(NULL, paste0("te_ns_", seq_len(ncol(b)))))))
@@ -173,11 +179,12 @@ parse_design <- function(id) {
   mods <- p[-(1:3)]
   uds <- intersect(mods, c("uds", "udsk", "udsc"))
   te <- intersect(mods, c("te", "te2"))
-  if (length(p) < 3 || !p[1] %in% c("lin", "ns2", "ns3") || !p[2] %in% c("cur", "int", "rsm") ||
+  if (length(p) < 3 || !p[1] %in% c("lin", "ns2", "ns3") || !p[2] %in% c("cur", "int", "rsm", "cud") ||
     !p[3] %in% names(memb_formulas) || length(uds) > 1 || length(te) > 1 ||
     !identical(mods, c(uds, if ("nwg" %in% mods) "nwg", if ("bm" %in% mods) "bm", te, if ("teh" %in% mods) "teh")))
     stop("Unknown design: ", id)
   list(id = id, shape = p[1], re = p[2], memb = p[3], classmb = memb_formulas[[p[3]]],
+    re_scale = if (p[2] == "cud") 10 else 1,   # years per unit of the random slope variable
     uds = if (length(uds)) uds else "none", nwg = "nwg" %in% mods, bm = "bm" %in% mods,
     te = if (length(te)) te else "none", teh = "teh" %in% mods)
 }
@@ -206,7 +213,8 @@ design_outcome_specs <- function(d) {
     mutate(
       spline = d$shape,
       # rsm: random age slope for memory only (intercept only for hippocampus and executive)
-      random = case_when(d$re == "int" ~ "~ 1", d$re == "rsm" & outcome != 4 ~ "~ 1", TRUE ~ random_cur),
+      random = case_when(d$re == "int" ~ "~ 1", d$re == "rsm" & outcome != 4 ~ "~ 1",
+        d$re == "cud" ~ sub("age_c$", "age_cd", random_cur), TRUE ~ random_cur),
       y = paste0("Z", outcome),
       basis_terms = paste(shape_terms(d$shape), collapse = " + "),
       cognitive = outcome %in% 4:5,
@@ -330,7 +338,12 @@ seed_values <- function(old_fit, d_old, d_new, K, templates) {
       new[paste0(c("te_ns_1", "te_ns_2"), sfx)] <- ob[[paste0("t_entry", sfx)]] * te_linear
     }
     if ("varcov 3" %in% names(ob) && !"varcov 3" %in% names(new)) {   # cur to int / rsm, per outcome
-      new["varcov 1"] <- ob["varcov 1"] + ob["varcov 3"] * var(a)
+      new["varcov 1"] <- ob["varcov 1"] + ob["varcov 3"] * var(a / d_old$re_scale)
+    }
+    if ("varcov 3" %in% names(ob) && "varcov 3" %in% names(new) && d_old$re_scale != d_new$re_scale) {
+      s <- d_new$re_scale / d_old$re_scale   # cur <-> cud: same model, slope per s years
+      new["varcov 2"] <- ob["varcov 2"] * s
+      new["varcov 3"] <- ob["varcov 3"] * s^2
     }
     new
   })
