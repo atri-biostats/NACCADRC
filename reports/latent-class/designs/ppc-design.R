@@ -53,9 +53,10 @@ design_setup <- function(fit, d, K) {
   person <- wide_qz %>% distinct(id, .keep_all = TRUE) %>% arrange(id)
   if (d$uds != "none") stopifnot("add_uds_column() first" = "uds3" %in% names(wide_qz))
   long <- wide_qz %>% mutate(uds3 = if ("uds3" %in% names(.)) uds3 else 0,
-      v3entry = if ("v3entry" %in% names(.)) v3entry else 0) %>%
+      v3entry = if ("v3entry" %in% names(.)) v3entry else 0,
+      mk6240 = if ("mk6240" %in% names(.)) mk6240 else 0) %>%
     select(id, age, age_c, age0, t_entry, any_of(c("te_ns_1", "te_ns_2")), SEX, EDUC, retest4, retest5,
-      uds3, v3entry, all_of(specs$y)) %>%
+      uds3, v3entry, mk6240, all_of(specs$y)) %>%
     pivot_longer(all_of(specs$y), names_to = "y", values_to = "Z") %>%
     filter(!is.na(Z)) %>%
     mutate(j = match(y, specs$y), i = match(id, person$id),
@@ -72,6 +73,7 @@ design_setup <- function(fit, d, K) {
       g_u = if ("uds3" %in% pn) p[["uds3"]] else 0,   # -uds: common UDS v3 offset
       g_uk = if ("uds3 class1" %in% pn) p[paste0("uds3 class", seq_len(K))] else rep(0, K),  # -udsk
       g_c = if ("v3entry" %in% pn) p[["v3entry"]] else 0,   # -udsc
+      g_m = if ("mk6240" %in% pn) p[["mk6240"]] else 0,     # -trc
       tt = tt, g_t = if (length(tt)) sapply(seq_len(K), function(k) p[paste0(tt, " class", k)]) else NULL,   # terms x K
       w = c(if (length(grep("^varprop", pn))) p[paste("varprop class", seq_len(K - 1))] else rep(1, K - 1), 1),  # -nwg
       sw = if ("cor1" %in% pn) abs(p[["cor1"]]) else 0,   # -bm: Brownian motion SD per sqrt(year)
@@ -89,7 +91,8 @@ design_setup <- function(fit, d, K) {
   }
   fixed_common <- map_dbl(par, "g_f")[long$j] * (long$SEX == "Female") +
     map_dbl(par, "g_e")[long$j] * long$EDUC + map_dbl(par, "g_r")[long$j] * long$retest +
-    map_dbl(par, "g_u")[long$j] * long$uds3 + map_dbl(par, "g_c")[long$j] * long$v3entry
+    map_dbl(par, "g_u")[long$j] * long$uds3 + map_dbl(par, "g_c")[long$j] * long$v3entry +
+    map_dbl(par, "g_m")[long$j] * long$mk6240
   sigma_obs <- map_dbl(par, "sigma")[long$j]
   # blocks = participant x outcome
   blk <- paste(long$i, long$j)

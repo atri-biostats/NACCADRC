@@ -59,6 +59,11 @@
 #     (as -te; the PET outcomes have too few repeat scans). t_entry counts
 #     from the first visit of any outcome, so it is usually > 0 at the first
 #     MRI.
+#   "-trc": tau PET tracer offset, common to all classes: mk6240 = 1 for
+#     tau scans with MK6240 (0 for flortaucipir). Absorbs what remains of
+#     the tracer difference after harmonization (METATEMPORALSUVR_FTP); it
+#     is identified within participants by tracer switchers and between
+#     participants by the case mix of each tracer, given the model.
 #   e.g. ns2-cur-age-uds, ns2-cur-age-udsc-nwg, ns2-cur-age-udsc-nwg-bm, ns2-cur-age-udsc-nwg-bm-te,
 #   ns2-cur-age-udsc-nwg-bm-te2-teh. Without modifiers, no version
 #   term and a common random-effect covariance (as before).
@@ -108,6 +113,8 @@ age0_basis <- splines::ns(age0_subj, knots = quantile(age0_subj, c(0.35, 0.65)),
 # for every row of a participant whose first memory or executive function
 # visit was on a v3 form. Rows are (id, age); NACCID and the visit date come
 # from ddl_qz.
+# Also adds mk6240 (1 for a tau PET scan with MK6240, else 0), the tracer
+# indicator of -trc designs.
 add_uds_column <- function(data, ddl_qz) {
   e <- new.env()
   data("uds_ftldlbd", package = "NACCADRC", envir = e)
@@ -123,6 +130,19 @@ add_uds_column <- function(data, ddl_qz) {
     left_join(visits %>% select(id, age, uds3), by = c("id", "age")) %>%
     left_join(visits %>% distinct(id, v3entry), by = "id") %>%
     mutate(uds3 = coalesce(uds3, 0), v3entry = coalesce(v3entry, 0))   # rows without cognition: unused
+  stopifnot(nrow(out) == nrow(data))
+  # tau PET tracer (-trc)
+  data("taupetnpdka", package = "NACCADRC", envir = e)
+  tracer <- as_tibble(e$taupetnpdka) %>%
+    transmute(NACCID, DATE = as.Date(SCANDATE), TRACER = as.character(TRACER)) %>%
+    distinct(NACCID, DATE, .keep_all = TRUE)
+  scans <- ddl_qz %>% filter(outcome == 3) %>% distinct(id, age, NACCID, DATE) %>%
+    mutate(DATE = as.Date(DATE)) %>% left_join(tracer, by = c("NACCID", "DATE"))
+  stopifnot("tau scan without a tracer" = !anyNA(scans$TRACER),
+    nrow(scans) == nrow(distinct(scans, id, age)))
+  out <- out %>% select(-any_of("mk6240")) %>%
+    left_join(scans %>% transmute(id, age, mk6240 = as.numeric(TRACER == "MK6240")), by = c("id", "age")) %>%
+    mutate(mk6240 = coalesce(mk6240, 0))   # rows without tau: unused
   stopifnot(nrow(out) == nrow(data))
   out
 }
@@ -181,12 +201,13 @@ parse_design <- function(id) {
   te <- intersect(mods, c("te", "te2"))
   if (length(p) < 3 || !p[1] %in% c("lin", "ns2", "ns3") || !p[2] %in% c("cur", "int", "rsm", "cud") ||
     !p[3] %in% names(memb_formulas) || length(uds) > 1 || length(te) > 1 ||
-    !identical(mods, c(uds, if ("nwg" %in% mods) "nwg", if ("bm" %in% mods) "bm", te, if ("teh" %in% mods) "teh")))
+    !identical(mods, c(uds, if ("nwg" %in% mods) "nwg", if ("bm" %in% mods) "bm", te, if ("teh" %in% mods) "teh",
+      if ("trc" %in% mods) "trc")))
     stop("Unknown design: ", id)
   list(id = id, shape = p[1], re = p[2], memb = p[3], classmb = memb_formulas[[p[3]]],
     re_scale = if (p[2] == "cud") 10 else 1,   # years per unit of the random slope variable
     uds = if (length(uds)) uds else "none", nwg = "nwg" %in% mods, bm = "bm" %in% mods,
-    te = if (length(te)) te else "none", teh = "teh" %in% mods)
+    te = if (length(te)) te else "none", teh = "teh" %in% mods, trc = "trc" %in% mods)
 }
 
 # Names of the class-specific trajectory terms (besides the intercept)
@@ -221,6 +242,7 @@ design_outcome_specs <- function(d) {
       te = case_when(cognitive & d$te != "none" ~ paste0(" + ", paste(te_terms(d$te), collapse = " + ")),
         outcome == 1 & d$teh ~ " + t_entry", TRUE ~ ""),
       extra = paste0(extra, if_else(cognitive & d$uds != "none", " + uds3", ""),
+        if_else(outcome == 3 & d$trc, " + mk6240", ""),
         if_else(cognitive & d$uds == "udsc", " + v3entry", ""), te),
       fixed = paste0(y, " ~ ", basis_terms, " + SEX + EDUC", extra),
       mixture = paste0("~ ", basis_terms, if_else(cognitive & d$uds == "udsk", " + uds3", ""), te),
@@ -237,7 +259,7 @@ design_outcome_specs <- function(d) {
 # uds3 by form version (the earlier "uds" fits coded it by visit date)
 k1_dir <- function(d) file.path(design_dir, "k1",
   paste(c(d$shape, d$re, switch(d$uds, none = NULL, udsc = "udsc", "udsf"), if (d$bm) "bm",
-    if (d$te != "none") d$te, if (d$teh) "teh"), collapse = "-"))
+    if (d$te != "none") d$te, if (d$teh) "teh", if (d$trc) "trc"), collapse = "-"))
 load_m1_design <- function(d) {
   dir.create(k1_dir(d), recursive = TRUE, showWarnings = FALSE)
   map(seq_len(nrow(outcome_specs)), function(r) {
@@ -328,6 +350,7 @@ seed_values <- function(old_fit, d_old, d_new, K, templates) {
     if ("v3entry" %in% names(new) && !"v3entry" %in% names(ob))
       new["v3entry"] <- get("m1", envir = globalenv())[[j]]$best[["v3entry"]]
     new[setdiff(grep("^varprop", names(new), value = TRUE), names(ob))] <- 1
+    if ("mk6240" %in% names(new) && !"mk6240" %in% names(ob)) new["mk6240"] <- 0   # -trc: start at no offset
     if ("cor1" %in% names(new) && !"cor1" %in% names(ob))
       new["cor1"] <- get("m1", envir = globalenv())[[j]]$best[["cor1"]]
     te_new <- setdiff(grep("^(t_entry|te_ns_\\d) class\\d+$", names(new), value = TRUE), names(ob))
